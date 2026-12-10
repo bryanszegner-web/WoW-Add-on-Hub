@@ -68,11 +68,6 @@ SENSITIVE_EXTENSIONS = {".pem", ".key", ".pfx", ".p12", ".kdbx", ".keystore"}
 
 CRITICAL_LUA_PATTERNS: List[Tuple[str, re.Pattern, str]] = [
     (
-        "os_escape",
-        re.compile(r"\b(?:os\.execute|io\.popen|io\.open|package\.loadlib|ffi\.cdef|ffi\.load)\s*\(", re.IGNORECASE),
-        "Un-sandboxed OS/FFI call detected (invalid in WoW Lua and indicative of non-addon or malicious code).",
-    ),
-    (
         "webhook_exfil",
         re.compile(r"https?://(?:ptb\.|canary\.)?(?:discord(?:app)?\.com)/api/webhooks/", re.IGNORECASE),
         "Embedded Discord webhook URL detected (common data/credential exfiltration vector).",
@@ -95,6 +90,11 @@ CRITICAL_LUA_PATTERNS: List[Tuple[str, re.Pattern, str]] = [
 ]
 
 CAUTION_LUA_PATTERNS: List[Tuple[str, re.Pattern, str]] = [
+    (
+        "os_escape",
+        re.compile(r"\b(?:os\.execute|io\.popen|io\.open|package\.loadlib|ffi\.cdef|ffi\.load)\s*\(", re.IGNORECASE),
+        "Non-WoW Lua OS/file call detected (blocked by WoW sandbox; common in shared CLI libraries like LibDeflate).",
+    ),
     (
         "dynamic_exec",
         re.compile(r"\b(?:loadstring|RunScript|setfenv|getfenv)\s*\("),

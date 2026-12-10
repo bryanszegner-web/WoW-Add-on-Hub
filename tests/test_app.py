@@ -155,9 +155,12 @@ def test_archive_screening_blocks_threats_and_warns_on_cautions():
 
     os_escape_zip = _make_zip({
         "EscAddon/EscAddon.toc": "## Title: Esc\n",
-        "EscAddon/Core.lua": 'os.execute("calc.exe")\n',
+        "EscAddon/Core.lua": 'io.open("local.txt")\n',
     })
-    assert screener.screen_zip_bytes("mallory/EscAddon", os_escape_zip).verdict == "BLOCKED"
+    rep_os = screener.screen_zip_bytes("bob/EscAddon", os_escape_zip)
+    assert rep_os.verdict == "CAUTION"
+    assert rep_os.requires_confirmation is True
+    assert any(f.category == "os_escape" for f in rep_os.findings)
 
     no_toc_zip = _make_zip({
         "NotAnAddon/readme.txt": "hello\n",
