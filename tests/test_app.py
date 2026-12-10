@@ -268,16 +268,31 @@ def test_fastapi_screening_install_and_uninstall(monkeypatch):
                 assert icon_res.status_code == 200
                 assert icon_res.headers["content-type"] == "image/png"
 
-                # FTS5 hyphenated search does not error
+                # FTS5 hyphenated search and strict flavor filtering
                 with main.db_conn:
-                    main.db_conn.execute(
-                        "INSERT INTO addons_fts (provider_id, name, author, summary) VALUES (?, ?, ?, ?)",
-                        ("dev/Deadly-Boss-Mods", "Deadly-Boss-Mods", "dev", "Boss alerts"),
+                    main.db_conn.executemany(
+                        "INSERT INTO addons_fts (provider_id, name, author, summary, flavors) VALUES (?, ?, ?, ?, ?)",
+                        [
+                            ("dev/Deadly-Boss-Mods", "Deadly-Boss-Mods", "dev", "Boss alerts", "mainline,classic"),
+                            ("dev/Deadly-Retail", "Deadly-Retail", "dev", "Retail only", "mainline"),
+                            ("dev/Deadly-Forever", "Deadly-Forever", "dev", "Forever compatible", "classic,forever"),
+                        ],
                     )
                 with patch.object(main.GitHubSearchProvider, "search", return_value=[]):
-                    sr = client.get("/api/search", params={"q": "Deadly-Boss"})
-                    assert sr.status_code == 200
-                    assert len(sr.json()["results"]) == 1
+                    sr_retail = client.get("/api/search", params={"q": "Deadly", "flavor": "retail", "strict": "true"})
+                    assert sr_retail.status_code == 200
+                    assert {r["provider_id"] for r in sr_retail.json()["results"]} == {
+                        "dev/Deadly-Boss-Mods",
+                        "dev/Deadly-Retail",
+                    }
+
+                    sr_forever = client.get("/api/search", params={"q": "Deadly", "flavor": "forever", "strict": "true"})
+                    assert sr_forever.status_code == 200
+                    assert {r["provider_id"] for r in sr_forever.json()["results"]} == {"dev/Deadly-Forever"}
+
+                    sr_all = client.get("/api/search", params={"q": "Deadly-Boss", "flavor": "forever", "strict": "false"})
+                    assert sr_all.status_code == 200
+                    assert len(sr_all.json()["results"]) == 1
 
                 # Pre-download screening flags repo tree executable as CAUTION, and archive screening still blocks exe in zip even with force=True
                 with patch("urllib.request.urlopen", side_effect=make_fake_urlopen(has_exe_in_tree=True)):

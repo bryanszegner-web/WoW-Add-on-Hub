@@ -20,7 +20,7 @@ import urllib.request
 import zipfile
 from abc import ABC, abstractmethod
 from contextlib import asynccontextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -78,6 +78,18 @@ FLAVOR_ASSET_EXCLUDES = {
     "retail": ("classic", "cata", "vanilla", "wrath", "bcc", "tbc", "mists", "forever"),
     "classic": ("retail", "mainline", "vanilla", "forever"),
     "forever": ("retail", "mainline", "cata", "wrath", "mists"),
+}
+
+FLAVOR_CATALOG_TAGS = {
+    "retail": {"mainline"},
+    "classic": {"classic", "cata", "mists", "wrath", "bcc", "titan"},
+    "forever": {"forever"},
+}
+
+FLAVOR_LABELS = {
+    "retail": "Retail",
+    "classic": "Classic",
+    "forever": "WoW Forever",
 }
 
 
@@ -214,6 +226,7 @@ class AddonListing:
     summary: str
     stars: int
     install_target: str
+    flavors: List[str] = field(default_factory=list)
 
 
 class AddonSearchProvider(ABC):
@@ -223,7 +236,7 @@ class AddonSearchProvider(ABC):
         pass
 
     @abstractmethod
-    def search(self, query: str, flavor: str = "retail", limit: int = 15) -> List[AddonListing]:
+    def search(self, query: str, flavor: str = "retail", limit: int = 15, strict: bool = True) -> List[AddonListing]:
         pass
 
 
@@ -243,44 +256,57 @@ class LocalCatalogProvider(AddonSearchProvider):
         reader = csv.DictReader(io.StringIO(raw_text))
         rows = []
         for row in reader:
-            repo = (row.get("repo") or row.get("slug") or row.get("url") or "").strip()
+            repo = (row.get("full_name") or row.get("repo") or row.get("slug") or row.get("url") or "").strip()
             if "github.com/" in repo:
                 repo = repo.split("github.com/")[-1].strip("/")
             if "/" not in repo:
                 continue
             author, name = repo.split("/", 1)
-            rows.append((repo, name, author, row.get("description", "Community catalog add-on")))
+            flavors_str = ",".join(
+                sorted({f.strip().lower() for f in (row.get("flavors") or "").split(",") if f.strip()})
+            )
+            rows.append((repo, name, author, row.get("description") or "Community catalog add-on", flavors_str))
 
         if rows:
             with self.conn:
                 self.conn.execute("DELETE FROM addons_fts")
                 self.conn.executemany(
-                    "INSERT INTO addons_fts (provider_id, name, author, summary) VALUES (?, ?, ?, ?)",
+                    "INSERT INTO addons_fts (provider_id, name, author, summary, flavors) VALUES (?, ?, ?, ?, ?)",
                     rows,
                 )
         return len(rows)
 
-    def search(self, query: str, flavor: str = "retail", limit: int = 15) -> List[AddonListing]:
+    def search(self, query: str, flavor: str = "retail", limit: int = 15, strict: bool = True) -> List[AddonListing]:
         tokens = re.findall(r"[A-Za-z0-9_]+", query)
         if not tokens:
             return []
         fts_query = " ".join(f'"{tok}"*' for tok in tokens)
+        allowed_tags = FLAVOR_CATALOG_TAGS.get(flavor) if strict else None
+        fetch_limit = max(limit * 15, 250) if allowed_tags else limit
         cursor = self.conn.execute(
-            "SELECT provider_id, name, author, summary FROM addons_fts WHERE addons_fts MATCH ? LIMIT ?",
-            (fts_query, limit),
+            "SELECT provider_id, name, author, summary, flavors FROM addons_fts WHERE addons_fts MATCH ? LIMIT ?",
+            (fts_query, fetch_limit),
         )
-        return [
-            AddonListing(
-                provider=self.provider_name,
-                provider_id=r[0],
-                name=r[1],
-                author=r[2],
-                summary=r[3],
-                stars=0,
-                install_target=r[0],
+        results: List[AddonListing] = []
+        for r in cursor.fetchall():
+            row_flavors = [f.strip().lower() for f in (r[4] or "").split(",") if f.strip()]
+            if allowed_tags and not (set(row_flavors) & allowed_tags):
+                continue
+            results.append(
+                AddonListing(
+                    provider=self.provider_name,
+                    provider_id=r[0],
+                    name=r[1],
+                    author=r[2],
+                    summary=r[3],
+                    stars=0,
+                    install_target=r[0],
+                    flavors=row_flavors,
+                )
             )
-            for r in cursor.fetchall()
-        ]
+            if len(results) >= limit:
+                break
+        return results
 
 
 class GitHubSearchProvider(AddonSearchProvider):
@@ -296,30 +322,62 @@ class GitHubSearchProvider(AddonSearchProvider):
     def provider_name(self) -> str:
         return "github"
 
-    def search(self, query: str, flavor: str = "retail", limit: int = 15) -> List[AddonListing]:
+    @staticmethod
+    def _infer_github_flavors(item: Dict) -> List[str]:
+        topics = [t.lower() for t in (item.get("topics") or [])]
+        text = f"{item.get('full_name', '')} {item.get('description') or ''} {' '.join(topics)}".lower()
+        detected = []
+        if any(k in text for k in ("retail", "mainline", "war-within", "dragonflight", "midnight")):
+            detected.append("mainline")
+        if any(k in text for k in ("classic", "vanilla", "tbc", "bcc", "wotlk", "wrath", "cata", "mists")):
+            detected.append("classic")
+        if "forever" in text:
+            detected.append("forever")
+        return detected
+
+    def search(self, query: str, flavor: str = "retail", limit: int = 15, strict: bool = True) -> List[AddonListing]:
+        q_str = f"{query} topic:world-of-warcraft-addon"
+        if strict and flavor == "forever":
+            q_str = f"{query} forever topic:world-of-warcraft-addon"
         params = urllib.parse.urlencode({
-            "q": f"{query} topic:world-of-warcraft-addon",
+            "q": q_str,
             "sort": "stars",
             "order": "desc",
-            "per_page": limit,
+            "per_page": min(30, max(limit * 2, limit)) if strict else limit,
         })
         url = f"https://api.github.com/search/repositories?{params}"
         req = urllib.request.Request(url, headers=self.headers)
         with urllib.request.urlopen(req, timeout=15) as resp:
             data = json.loads(resp.read().decode("utf-8"))
 
-        return [
-            AddonListing(
-                provider=self.provider_name,
-                provider_id=item["full_name"],
-                name=item["name"],
-                author=item["owner"]["login"],
-                summary=item.get("description") or "GitHub WoW Add-on",
-                stars=item.get("stargazers_count", 0),
-                install_target=item["full_name"],
+        results: List[AddonListing] = []
+        for item in data.get("items", []):
+            inferred = self._infer_github_flavors(item)
+            if strict and inferred:
+                if flavor == "retail" and "mainline" not in inferred:
+                    continue
+                if flavor == "classic" and "classic" not in inferred:
+                    continue
+                if flavor == "forever" and "forever" not in inferred:
+                    continue
+            elif strict and flavor == "forever":
+                continue
+
+            results.append(
+                AddonListing(
+                    provider=self.provider_name,
+                    provider_id=item["full_name"],
+                    name=item["name"],
+                    author=item["owner"]["login"],
+                    summary=item.get("description") or "GitHub WoW Add-on",
+                    stars=item.get("stargazers_count", 0),
+                    install_target=item["full_name"],
+                    flavors=inferred,
+                )
             )
-            for item in data.get("items", [])
-        ]
+            if len(results) >= limit:
+                break
+        return results
 
 
 class AddonDirectoryEngine:
@@ -329,12 +387,18 @@ class AddonDirectoryEngine:
     def register_provider(self, provider: AddonSearchProvider) -> None:
         self.providers.append(provider)
 
-    def search_all(self, query: str, flavor: str = "retail", limit_per_provider: int = 10) -> List[AddonListing]:
+    def search_all(
+        self,
+        query: str,
+        flavor: str = "retail",
+        limit_per_provider: int = 10,
+        strict: bool = True,
+    ) -> List[AddonListing]:
         results: List[AddonListing] = []
         seen = set()
         for provider in self.providers:
             try:
-                for hit in provider.search(query=query, flavor=flavor, limit=limit_per_provider):
+                for hit in provider.search(query=query, flavor=flavor, limit=limit_per_provider, strict=strict):
                     key = hit.install_target.lower()
                     if key not in seen:
                         seen.add(key)
@@ -512,9 +576,12 @@ class GitHubAddonUpdater:
 
 db_conn = sqlite3.connect(DB_PATH, check_same_thread=False)
 with db_conn:
+    fts_cols = [r[1] for r in db_conn.execute("PRAGMA table_info(addons_fts)").fetchall()]
+    if fts_cols and "flavors" not in fts_cols:
+        db_conn.execute("DROP TABLE addons_fts")
     db_conn.execute("""
         CREATE VIRTUAL TABLE IF NOT EXISTS addons_fts USING fts5(
-            provider_id, name, author, summary
+            provider_id, name, author, summary, flavors
         )
     """)
     db_conn.execute("""
@@ -615,9 +682,13 @@ def update_all_addons(payload: BatchUpdateRequest):
 
 
 @app.get("/api/search")
-def search_addons(q: str = Query(..., min_length=2), flavor: str = Query("retail")):
-    listings = directory_engine.search_all(query=q, flavor=flavor)
-    return {"query": q, "results": [asdict(item) for item in listings]}
+def search_addons(
+    q: str = Query(..., min_length=2),
+    flavor: str = Query("retail"),
+    strict: bool = Query(True),
+):
+    listings = directory_engine.search_all(query=q, flavor=flavor, strict=strict)
+    return {"query": q, "flavor": flavor, "strict": strict, "results": [asdict(item) for item in listings]}
 
 
 @app.post("/api/screen")
@@ -738,7 +809,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     .brand { display: flex; align-items: center; gap: 10px; }
     .brand img { width: 32px; height: 32px; border-radius: 50%; }
     h1 { color: #38bdf8; margin: 0; font-size: 22px; }
-    .bar { display: flex; gap: 8px; margin-bottom: 12px; }
+    .bar { display: flex; gap: 8px; margin-bottom: 12px; align-items: center; }
+    .toggle { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #cbd5e1; white-space: nowrap; cursor: pointer; }
+    .toggle input { width: auto; margin: 0; }
     input, select, button { padding: 9px 14px; border-radius: 6px; border: 1px solid #334155; background: #1e293b; color: #f8fafc; font-size: 13px; }
     input.path { flex: 1; }
     button { background: #0284c7; border: none; cursor: pointer; font-weight: 600; }
@@ -791,6 +864,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     </div>
     <div class="bar">
       <input id="searchBox" class="path" placeholder="Search new add-ons (e.g., Details, WeakAuras, DeadlyBossMods)..." onkeydown="if(event.key==='Enter') searchAddons()" />
+      <label class="toggle" title="Only show add-ons verified for the selected WoW version">
+        <input type="checkbox" id="strictFlavor" checked onchange="if (activeView === 'search') searchAddons()" />
+        Strict flavor filter
+      </label>
       <button onclick="searchAddons()">Search Directory</button>
     </div>
     <div id="status"></div>
@@ -808,6 +885,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <script>
     let detectedPaths = {};
     let pendingUpdates = {};
+    let activeView = 'installed';
     const statusEl = document.getElementById('status');
     const listEl = document.getElementById('list');
     const updateAllBtn = document.getElementById('updateAllBtn');
@@ -861,11 +939,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const flavor = document.getElementById('flavor').value;
       if (detectedPaths[flavor]) {
         document.getElementById('wowPath').value = detectedPaths[flavor];
+      }
+      if (activeView === 'search' && document.getElementById('searchBox').value.trim().length >= 2) {
+        searchAddons();
+      } else if (detectedPaths[flavor]) {
         loadInstalled();
       }
     }
 
     async function loadInstalled() {
+      activeView = 'installed';
       const path = encodeURIComponent(document.getElementById('wowPath').value);
       const flavor = document.getElementById('flavor').value;
       if (!path) return;
@@ -937,17 +1020,27 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     async function searchAddons() {
-      const q = encodeURIComponent(document.getElementById('searchBox').value);
-      const flavor = document.getElementById('flavor').value;
-      if (!q) return;
-      statusEl.textContent = 'Searching directory...';
-      const res = await fetch(`/api/search?q=${q}&flavor=${flavor}`);
+      const rawQ = document.getElementById('searchBox').value.trim();
+      const q = encodeURIComponent(rawQ);
+      const flavorSelect = document.getElementById('flavor');
+      const flavor = flavorSelect.value;
+      const flavorLabel = flavorSelect.options[flavorSelect.selectedIndex].text;
+      const strict = document.getElementById('strictFlavor').checked;
+      if (rawQ.length < 2) return;
+      activeView = 'search';
+      statusEl.textContent = `Searching directory for ${flavorLabel}...`;
+      const res = await fetch(`/api/search?q=${q}&flavor=${flavor}&strict=${strict}`);
       const data = await res.json();
-      statusEl.textContent = `Search Results (${data.results.length})`;
-      listEl.innerHTML = data.results.map(item => `
+      const modeNote = strict ? `${flavorLabel} only` : 'All flavors';
+      statusEl.textContent = `Search Results (${data.results.length} — ${modeNote})`;
+      listEl.innerHTML = data.results.map(item => {
+        const flavorBadges = (item.flavors && item.flavors.length)
+          ? item.flavors.map(f => `<span class="badge">${escapeHtml(f)}</span>`).join('')
+          : '<span class="badge">unverified</span>';
+        return `
         <div class="card">
           <div>
-            <strong>${escapeHtml(item.name)}</strong> <span class="badge">${escapeHtml(item.provider)}</span>
+            <strong>${escapeHtml(item.name)}</strong> <span class="badge">${escapeHtml(item.provider)}</span>${flavorBadges}
             <div class="meta">${escapeHtml(item.install_target)} — ${escapeHtml(item.summary)}</div>
           </div>
           <div class="actions">
@@ -955,7 +1048,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <button onclick="screenAndInstall(${escapeHtml(JSON.stringify(item.install_target))})">Install</button>
           </div>
         </div>
-      `).join('') || '<p>No matching add-ons found.</p>';
+      `;
+      }).join('') || `<p>No matching add-ons found for ${escapeHtml(flavorLabel)}.${strict ? ' Uncheck "Strict flavor filter" to search other WoW versions.' : ''}</p>`;
     }
 
     function showScreeningModal(report, onConfirmInstall) {
