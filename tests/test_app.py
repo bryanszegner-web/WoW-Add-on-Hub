@@ -76,7 +76,7 @@ def test_pre_download_repo_screening():
     assert rep.verdict == "SAFE"
     assert rep.passed is True
 
-    # Executable inside repo tree must block prior to download
+    # Executable inside source repo tree warns (CAUTION) while release zip remains strictly blocked
     def fake_get_exe(url):
         if url.endswith("/repos/mallory/BadAddon"):
             return {
@@ -104,9 +104,22 @@ def test_pre_download_repo_screening():
             "download_url": "https://github.com/mallory/BadAddon/releases/download/v1.0.0/BadAddon.zip",
         },
     )
-    assert bad_rep.verdict == "BLOCKED"
-    assert bad_rep.passed is False
-    assert any(f.category == "executable_payload" for f in bad_rep.findings)
+    assert bad_rep.verdict == "CAUTION"
+    assert bad_rep.requires_confirmation is True
+    assert any(f.category == "repo_tree_executables" for f in bad_rep.findings)
+
+    # Untrusted download URL must still hard-block pre-download
+    untrusted_rep = bad_screener.screen_github_repo(
+        "mallory/BadAddon",
+        release_info={
+            "version": "v1.0.0",
+            "asset_name": "BadAddon.zip",
+            "asset_size": 1024,
+            "download_url": "https://evil.example.com/BadAddon.zip",
+        },
+    )
+    assert untrusted_rep.verdict == "BLOCKED"
+    assert untrusted_rep.passed is False
 
 
 def test_archive_screening_blocks_threats_and_warns_on_cautions():
@@ -263,16 +276,38 @@ def test_fastapi_screening_install_and_uninstall(monkeypatch):
                     assert sr.status_code == 200
                     assert len(sr.json()["results"]) == 1
 
-                # Pre-download screening blocks repo with executable before downloading zip
+                # Pre-download screening flags repo tree executable as CAUTION, and archive screening still blocks exe in zip even with force=True
                 with patch("urllib.request.urlopen", side_effect=make_fake_urlopen(has_exe_in_tree=True)):
                     scr = client.post("/api/screen", json={"repo": "dev/Multi", "flavor": "retail"})
                     assert scr.status_code == 200
-                    assert scr.json()["verdict"] == "BLOCKED"
+                    assert scr.json()["verdict"] == "CAUTION"
 
+                    caut_tree = client.post("/api/install", json={
+                        "repo": "dev/Multi",
+                        "addons_path": str(addons_dir),
+                        "flavor": "retail",
+                        "force": False,
+                    })
+                    assert caut_tree.status_code == 409
+                    assert not (addons_dir / "MultiCore").exists()
+
+                bad_zip = _make_zip({
+                    "MultiCore/MultiCore.toc": "## Title: Bad\n",
+                    "MultiCore/payload.exe": b"MZ",
+                })
+
+                def fake_urlopen_bad_zip(req, timeout=15):
+                    url = req.full_url if hasattr(req, "full_url") else str(req)
+                    if url.endswith("/releases/latest") or "/git/trees/" in url or url.endswith("/repos/dev/Multi"):
+                        return make_fake_urlopen(has_exe_in_tree=True)(req, timeout=timeout)
+                    return FakeResp(bad_zip)
+
+                with patch("urllib.request.urlopen", side_effect=fake_urlopen_bad_zip):
                     blk = client.post("/api/install", json={
                         "repo": "dev/Multi",
                         "addons_path": str(addons_dir),
                         "flavor": "retail",
+                        "force": True,
                     })
                     assert blk.status_code == 403
                     assert not (addons_dir / "MultiCore").exists()

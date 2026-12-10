@@ -350,10 +350,36 @@ class AddonSecurityScreener:
                     )
                 )
 
+            tree_exec_paths: List[str] = []
+            tree_sensitive_paths: List[str] = []
             for path in tree_entries:
-                sev, cat, msg = _classify_filename(path)
+                sev, cat, _ = _classify_filename(path)
                 if sev == "critical":
-                    findings.append(ScreeningFinding(sev, cat, msg, detail=path))
+                    if cat == "sensitive_file":
+                        tree_sensitive_paths.append(path)
+                    else:
+                        tree_exec_paths.append(path)
+
+            if tree_sensitive_paths:
+                sample = ", ".join(tree_sensitive_paths[:5])
+                findings.append(
+                    ScreeningFinding(
+                        "warning",
+                        "repo_tree_sensitive_files",
+                        f"Source repository contains {len(tree_sensitive_paths)} sensitive/key file(s) (release .zip will still be strictly screened).",
+                        detail=sample,
+                    )
+                )
+            if tree_exec_paths:
+                sample = ", ".join(tree_exec_paths[:5])
+                findings.append(
+                    ScreeningFinding(
+                        "warning",
+                        "repo_tree_executables",
+                        f"Source repository contains {len(tree_exec_paths)} executable/script file(s) (often CI/build tooling excluded from releases; release .zip will still be strictly screened).",
+                        detail=sample,
+                    )
+                )
         except Exception:
             trust_signals["tree_files_checked"] = 0
 
