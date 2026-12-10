@@ -16,10 +16,14 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
-APP_NAME = "WoW Add-on Hub"
-APP_VERSION = "1.2.0"
+ROOT_DIR = Path(__file__).resolve().parents[1]
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from src.version import APP_NAME, APP_REPO, APP_VERSION  # noqa: E402
+
 APP_PUBLISHER = "WoW Add-on Hub"
-APP_URL = "https://github.com/bryanszegner-web/WoW-Add-on-Hub"
+APP_URL = f"https://github.com/{APP_REPO}"
 EXE_NAME = "WoWAddonHub.exe"
 UNINSTALL_EXE_NAME = "Uninstall.exe"
 UNINSTALL_REG_SUBKEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\WoWAddonHub"
@@ -164,6 +168,7 @@ def perform_install(
 
     # Stop any running instance inside target directory before overwriting
     if stop_running and sys.platform == "win32":
+        time.sleep(0.6)
         subprocess.run(
             ["taskkill", "/F", "/IM", EXE_NAME],
             stdout=subprocess.DEVNULL,
@@ -173,7 +178,14 @@ def perform_install(
 
     report("Copying WoWAddonHub.exe...")
     dest_exe = install_dir / EXE_NAME
-    shutil.copy2(payload_exe, dest_exe)
+    for attempt in range(12):
+        try:
+            shutil.copy2(payload_exe, dest_exe)
+            break
+        except PermissionError:
+            if attempt == 11:
+                raise
+            time.sleep(0.4)
 
     icon_src = root / "assets" / "icon.ico"
     dest_icon = install_dir / "icon.ico"
@@ -539,6 +551,7 @@ def main(argv: Optional[list] = None) -> int:
     parser.add_argument("--install-dir", type=str, default=None, help="Target installation directory")
     parser.add_argument("--no-desktop", action="store_true", help="Skip desktop shortcut")
     parser.add_argument("--no-start-menu", action="store_true", help="Skip start menu shortcut")
+    parser.add_argument("--launch", action="store_true", help="Launch app after silent installation")
     args = parser.parse_args(argv)
 
     bundle_root = get_bundle_root()
@@ -554,12 +567,14 @@ def main(argv: Optional[list] = None) -> int:
         if args.uninstall:
             perform_uninstall(target_dir)
         else:
-            perform_install(
+            dest_exe = perform_install(
                 target_dir,
                 create_desktop_shortcut=not args.no_desktop,
                 create_start_menu_shortcut=not args.no_start_menu,
                 bundle_root=bundle_root,
             )
+            if args.launch:
+                subprocess.Popen([str(dest_exe)], cwd=str(dest_exe.parent))
         return 0
 
     run_gui(uninstall_mode=args.uninstall, initial_dir=target_dir)

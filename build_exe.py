@@ -10,6 +10,8 @@ import sys
 from pathlib import Path
 from typing import Optional
 
+from src.version import APP_VERSION
+
 
 def find_inno_compiler() -> Optional[Path]:
     found = shutil.which("ISCC") or shutil.which("iscc")
@@ -68,7 +70,10 @@ def main(argv: Optional[list] = None) -> int:
             raise SystemExit("Inno Setup 6 (ISCC.exe) not found.")
         if iscc:
             print("Running Inno Setup:", iscc)
-            rc = subprocess.call([str(iscc), str(root / "installer" / "WoWAddonHub.iss")], cwd=str(root))
+            rc = subprocess.call(
+                [str(iscc), f"/DMyAppVersion={APP_VERSION}", str(root / "installer" / "WoWAddonHub.iss")],
+                cwd=str(root),
+            )
         else:
             rc = run_pyinstaller(root / "WoWAddonHubSetup.spec", root)
         if rc != 0:

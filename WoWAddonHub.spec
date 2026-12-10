@@ -14,7 +14,9 @@ a = Analysis(
         (str(project_root / "assets" / "icon.ico"), "assets"),
     ],
     hiddenimports=[
+        "src.app_updater",
         "src.screener",
+        "src.version",
         "uvicorn.logging",
         "uvicorn.loops",
         "uvicorn.loops.auto",

@@ -1,5 +1,7 @@
 #define MyAppName "WoW Add-on Hub"
+#ifndef MyAppVersion
 #define MyAppVersion "1.2.0"
+#endif
 #define MyAppPublisher "WoW Add-on Hub"
 #define MyAppURL "https://github.com/bryanszegner-web/WoW-Add-on-Hub"
 #define MyAppExeName "WoWAddonHub.exe"

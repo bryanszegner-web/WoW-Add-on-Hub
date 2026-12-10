@@ -30,7 +30,9 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
+from src.app_updater import AppSelfUpdater
 from src.screener import AddonSecurityScreener, ScreeningReport, validate_repo_slug
+from src.version import APP_REPO, APP_VERSION
 
 
 def get_resource_path(relative_path: str) -> Path:
@@ -599,6 +601,7 @@ directory_engine = AddonDirectoryEngine()
 directory_engine.register_provider(catalog_provider)
 directory_engine.register_provider(GitHubSearchProvider(token=GITHUB_TOKEN))
 updater_service = GitHubAddonUpdater(db_conn, token=GITHUB_TOKEN)
+app_updater = AppSelfUpdater(repo=APP_REPO, current_version=APP_VERSION, token=GITHUB_TOKEN)
 DETECTED_PATHS = detect_wow_installations()
 
 
@@ -612,7 +615,7 @@ async def lifespan(app: FastAPI):
     db_conn.close()
 
 
-app = FastAPI(title="WoW Add-on Hub", version="1.2.0", lifespan=lifespan)
+app = FastAPI(title="WoW Add-on Hub", version=APP_VERSION, lifespan=lifespan)
 
 
 class ScreenRequest(BaseModel):
@@ -637,6 +640,35 @@ def get_app_icon():
     if not ICON_PNG_PATH.is_file():
         raise HTTPException(status_code=404, detail="App icon not found.")
     return FileResponse(str(ICON_PNG_PATH), media_type="image/png")
+
+
+@app.get("/api/app-update")
+def check_app_update():
+    return app_updater.check_for_update()
+
+
+@app.post("/api/app-update/apply")
+def apply_app_update():
+    info = app_updater.check_for_update()
+    if not info.get("update_available"):
+        raise HTTPException(status_code=400, detail="No newer application release is available.")
+    if info.get("mode") == "source":
+        return {
+            "status": "manual",
+            "message": "Running from Python source. Pull the latest changes or download the release manually.",
+            "release_url": info.get("release_url"),
+        }
+    try:
+        downloaded = app_updater.download_and_verify(info)
+        app_updater.launch_update(downloaded, info["mode"])
+        threading.Timer(0.6, os._exit, args=(0,)).start()
+        return {
+            "status": "updating",
+            "latest_version": info.get("latest_version"),
+            "asset_name": info.get("asset_name"),
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.get("/api/detect-paths")
@@ -846,8 +878,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="brand">
         <img src="/assets/icon.png" alt="WoW Add-on Hub Logo" />
         <h1>WoW Add-on Hub</h1>
+        <span id="appVersionBadge" class="badge"></span>
       </div>
-      <div>
+      <div class="actions">
+        <button id="appUpdateBtn" class="warning" style="display:none;" onclick="promptAppUpdate()"></button>
         <button onclick="loadInstalled()">My Add-ons</button>
         <button class="secondary" onclick="checkAllUpdates()">Check Updates</button>
         <button id="updateAllBtn" class="success" style="display:none;" onclick="updateAll()">Update All</button>
@@ -886,9 +920,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     let detectedPaths = {};
     let pendingUpdates = {};
     let activeView = 'installed';
+    let appUpdateInfo = null;
     const statusEl = document.getElementById('status');
     const listEl = document.getElementById('list');
     const updateAllBtn = document.getElementById('updateAllBtn');
+    const appUpdateBtn = document.getElementById('appUpdateBtn');
+    const appVersionBadge = document.getElementById('appVersionBadge');
     const modalBackdrop = document.getElementById('modalBackdrop');
     const modalTitle = document.getElementById('modalTitle');
     const modalBody = document.getElementById('modalBody');
@@ -909,7 +946,73 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       modalFooter.innerHTML = '';
     }
 
+    async function checkAppUpdate() {
+      try {
+        const res = await fetch('/api/app-update');
+        if (!res.ok) return;
+        const data = await res.json();
+        appUpdateInfo = data;
+        if (data.current_version) {
+          appVersionBadge.textContent = `v${data.current_version}`;
+        }
+        if (data.update_available) {
+          appUpdateBtn.style.display = 'inline-block';
+          appUpdateBtn.textContent = `Update App (v${data.latest_version})`;
+        } else {
+          appUpdateBtn.style.display = 'none';
+        }
+      } catch (e) {
+        // Ignore network/offline errors during startup app-update poll
+      }
+    }
+
+    function promptAppUpdate() {
+      if (!appUpdateInfo || !appUpdateInfo.update_available) return;
+      modalTitle.innerHTML = `Application Update Available <span class="badge update">v${escapeHtml(appUpdateInfo.latest_version)}</span>`;
+      const checksumNote = appUpdateInfo.checksum_url
+        ? 'SHA-256 checksum verification will be enforced using SHA256SUMS.txt before launching the update.'
+        : 'Downloaded directly over HTTPS from GitHub Releases.';
+      modalBody.innerHTML = `
+        <p>A new version of <strong>WoW Add-on Hub</strong> is available.</p>
+        <div class="meta">Current: v${escapeHtml(appUpdateInfo.current_version)} | New: v${escapeHtml(appUpdateInfo.latest_version)} | Asset: ${escapeHtml(appUpdateInfo.asset_name || 'Release')}</div>
+        <p style="margin-top:10px;">${escapeHtml(checksumNote)}</p>
+      `;
+      modalFooter.innerHTML = '';
+
+      const cancelBtn = document.createElement('button');
+      cancelBtn.className = 'secondary';
+      cancelBtn.textContent = 'Later';
+      cancelBtn.onclick = closeModal;
+      modalFooter.appendChild(cancelBtn);
+
+      const updateBtn = document.createElement('button');
+      updateBtn.className = 'success';
+      updateBtn.textContent = appUpdateInfo.mode === 'source' ? 'View Release Details' : 'Download & Restart';
+      updateBtn.onclick = () => {
+        closeModal();
+        applyAppUpdate();
+      };
+      modalFooter.appendChild(updateBtn);
+      modalBackdrop.classList.add('open');
+    }
+
+    async function applyAppUpdate() {
+      statusEl.textContent = `Downloading & verifying v${appUpdateInfo.latest_version}...`;
+      const res = await fetch('/api/app-update/apply', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) {
+        statusEl.textContent = `App update error: ${data.detail}`;
+        return;
+      }
+      if (data.status === 'manual') {
+        statusEl.textContent = `${data.message} (${data.release_url})`;
+        return;
+      }
+      statusEl.textContent = `Verified v${data.latest_version}. Restarting to apply update...`;
+    }
+
     async function init() {
+      checkAppUpdate();
       const res = await fetch('/api/detect-paths');
       const data = await res.json();
       detectedPaths = data.paths || {};

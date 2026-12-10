@@ -409,3 +409,112 @@ def test_installer_install_and_uninstall(monkeypatch):
         assert not (fake_home / "Desktop" / f"{setup_gui.APP_NAME}.lnk").exists()
         assert not sm_dir.exists()
 
+
+def test_app_self_updater_and_endpoints(monkeypatch):
+    import hashlib
+    from src.app_updater import (
+        AppSelfUpdater,
+        detect_install_mode,
+        is_newer_version,
+        parse_sha256sums,
+    )
+
+    assert is_newer_version("v1.3.0", "1.2.0") is True
+    assert is_newer_version("v1.2.0", "1.2.0") is False
+    assert is_newer_version("v1.1.9", "1.2.0") is False
+
+    payload = b"MZ-UPDATED-SETUP-BINARY"
+    good_hash = hashlib.sha256(payload).hexdigest()
+    bad_hash = "0" * 64
+
+    release_json = json.dumps({
+        "tag_name": "v1.3.0",
+        "html_url": "https://github.com/bryanszegner-web/WoW-Add-on-Hub/releases/tag/v1.3.0",
+        "assets": [
+            {
+                "name": "WoWAddonHub.exe",
+                "size": len(payload),
+                "browser_download_url": "https://github.com/bryanszegner-web/WoW-Add-on-Hub/releases/download/v1.3.0/WoWAddonHub.exe",
+            },
+            {
+                "name": "WoWAddonHub-Setup-1.3.0.exe",
+                "size": len(payload),
+                "browser_download_url": "https://github.com/bryanszegner-web/WoW-Add-on-Hub/releases/download/v1.3.0/WoWAddonHub-Setup-1.3.0.exe",
+            },
+            {
+                "name": "SHA256SUMS.txt",
+                "size": 256,
+                "browser_download_url": "https://github.com/bryanszegner-web/WoW-Add-on-Hub/releases/download/v1.3.0/SHA256SUMS.txt",
+            },
+        ],
+    }).encode("utf-8")
+
+    sums_text = f"{good_hash}  WoWAddonHub-Setup-1.3.0.exe\n{good_hash}  WoWAddonHub.exe\n".encode("utf-8")
+    assert parse_sha256sums(sums_text.decode("utf-8"))["WoWAddonHub.exe"] == good_hash
+
+    def fake_get_bytes(url: str) -> bytes:
+        if url.endswith("/releases/latest"):
+            return release_json
+        if url.endswith("SHA256SUMS.txt"):
+            return sums_text
+        return payload
+
+    updater = AppSelfUpdater(current_version="1.2.0", http_get_bytes=fake_get_bytes)
+    info_inst = updater.check_for_update(mode="installer")
+    assert info_inst["update_available"] is True
+    assert info_inst["asset_name"] == "WoWAddonHub-Setup-1.3.0.exe"
+
+    info_port = updater.check_for_update(mode="portable")
+    assert info_port["update_available"] is True
+    assert info_port["asset_name"] == "WoWAddonHub.exe"
+
+    with tempfile.TemporaryDirectory() as tmp_dl:
+        dl_path = updater.download_and_verify(info_inst, dest_dir=Path(tmp_dl))
+        assert dl_path.is_file()
+        assert dl_path.read_bytes() == payload
+
+        # Tampered checksum must be rejected
+        tampered_updater = AppSelfUpdater(
+            current_version="1.2.0",
+            http_get_bytes=lambda u: f"{bad_hash}  WoWAddonHub-Setup-1.3.0.exe\n".encode("utf-8") if u.endswith("SHA256SUMS.txt") else fake_get_bytes(u),
+        )
+        with pytest.raises(ValueError, match="SHA-256 verification failed"):
+            tampered_updater.download_and_verify(info_inst, dest_dir=Path(tmp_dl))
+
+        # detect_install_mode checks
+        fake_dir = Path(tmp_dl) / "app"
+        fake_dir.mkdir()
+        fake_exe = fake_dir / "WoWAddonHub.exe"
+        fake_exe.write_bytes(b"exe")
+        assert detect_install_mode(fake_exe, frozen=False) == "source"
+        assert detect_install_mode(fake_exe, frozen=True) == "portable"
+        (fake_dir / "Uninstall.exe").write_bytes(b"uninst")
+        assert detect_install_mode(fake_exe, frozen=True) == "installer"
+
+    # FastAPI endpoints test
+    with tempfile.TemporaryDirectory() as tmp_appdata:
+        monkeypatch.setenv("LOCALAPPDATA", tmp_appdata)
+        monkeypatch.setenv("APPDATA", tmp_appdata)
+        if "main" in sys.modules:
+            del sys.modules["main"]
+        import main  # noqa: E402
+
+        with patch.object(main.catalog_provider, "sync_from_csv_url", return_value=0), patch.object(
+            main.app_updater, "check_for_update", return_value=info_inst
+        ):
+            with TestClient(main.app) as client:
+                r = client.get("/api/app-update")
+                assert r.status_code == 200
+                assert r.json()["update_available"] is True
+
+                with patch.object(main.app_updater, "download_and_verify", return_value=Path("fake.exe")), patch.object(
+                    main.app_updater, "launch_update"
+                ) as mock_launch, patch("threading.Timer") as mock_timer:
+                    # Force installer mode in returned info
+                    r_apply = client.post("/api/app-update/apply")
+                    assert r_apply.status_code == 200
+                    assert r_apply.json()["status"] == "updating"
+                    mock_launch.assert_called_once()
+                    mock_timer.assert_called_once()
+
+

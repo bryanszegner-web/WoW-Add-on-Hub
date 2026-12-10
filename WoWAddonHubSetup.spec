@@ -1,9 +1,14 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+import sys
 from pathlib import Path
 
 block_cipher = None
 project_root = Path(SPECPATH)
+if str(project_root) not in sys.path:
+    sys.path.insert(0, str(project_root))
+
+from src.version import APP_VERSION  # noqa: E402
 
 a = Analysis(
     [str(project_root / "installer" / "setup_gui.py")],
@@ -16,6 +21,7 @@ a = Analysis(
         (str(project_root / "LICENSE"), "."),
     ],
     hiddenimports=[
+        "src.version",
         "win32com.client",
     ],
     hookspath=[],
@@ -48,7 +54,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name="WoWAddonHub-Setup-1.2.0",
+    name=f"WoWAddonHub-Setup-{APP_VERSION}",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
