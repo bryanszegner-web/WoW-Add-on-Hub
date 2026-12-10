@@ -229,8 +229,25 @@ def test_fastapi_screening_install_and_uninstall(monkeypatch):
 
         with patch.object(main.catalog_provider, "sync_from_csv_url", return_value=0):
             with TestClient(main.app) as client:
-                # Icon and dashboard
-                assert client.get("/").status_code == 200
+                # Icon, dashboard, and WoW Forever flavor support
+                dash = client.get("/")
+                assert dash.status_code == 200
+                assert 'value="forever"' in dash.text
+                assert "WoW Forever" in dash.text
+                assert "classic_era" not in dash.text
+                assert "classic_era" not in main.FLAVOR_DIRS
+                assert main.FLAVOR_DIRS["forever"] == "_forever_"
+
+                forever_addons = addons_dir.parents[2] / "_forever_" / "Interface" / "AddOns"
+                (forever_addons / "ForeverSample").mkdir(parents=True)
+                (forever_addons / "ForeverSample" / "ForeverSample_Forever.toc").write_text(
+                    "## Title: Forever Sample\n## Version: 1.60.1\n## Author: Dev\n",
+                    encoding="utf-8",
+                )
+                forever_scanned = main.scan_addons_folder(str(forever_addons), flavor="forever")
+                assert len(forever_scanned) == 1
+                assert forever_scanned[0]["title"] == "Forever Sample"
+
                 icon_res = client.get("/assets/icon.png")
                 assert icon_res.status_code == 200
                 assert icon_res.headers["content-type"] == "image/png"

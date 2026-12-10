@@ -65,19 +65,19 @@ WOW_COLOR_CODE_RE = re.compile(r"\|c[0-9a-fA-F]{8}|\|r")
 FLAVOR_DIRS = {
     "retail": "_retail_",
     "classic": "_classic_",
-    "classic_era": "_classic_era_",
+    "forever": "_forever_",
 }
 
 FLAVOR_SUFFIXES = {
     "retail": ["_Mainline.toc", "_Standard.toc", ".toc"],
     "classic": ["_Classic.toc", "_Cata.toc", "_Mists.toc", ".toc"],
-    "classic_era": ["_Vanilla.toc", "_Classic.toc", ".toc"],
+    "forever": ["_Forever.toc", "_Vanilla.toc", "_Classic.toc", ".toc"],
 }
 
 FLAVOR_ASSET_EXCLUDES = {
-    "retail": ("classic", "cata", "vanilla", "wrath", "bcc", "tbc", "mists"),
-    "classic": ("retail", "mainline", "vanilla"),
-    "classic_era": ("retail", "mainline", "cata", "wrath", "mists"),
+    "retail": ("classic", "cata", "vanilla", "wrath", "bcc", "tbc", "mists", "forever"),
+    "classic": ("retail", "mainline", "vanilla", "forever"),
+    "forever": ("retail", "mainline", "cata", "wrath", "mists"),
 }
 
 
@@ -784,7 +784,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <select id="flavor" onchange="onFlavorChange()">
         <option value="retail">Retail</option>
         <option value="classic">Classic</option>
-        <option value="classic_era">Classic Era</option>
+        <option value="forever">WoW Forever</option>
       </select>
       <input id="wowPath" class="path" placeholder="Auto-detecting World of Warcraft AddOns folder..." />
       <button class="secondary" onclick="pickFolder()">Browse...</button>

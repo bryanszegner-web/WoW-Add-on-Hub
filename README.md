@@ -4,7 +4,7 @@ Native desktop World of Warcraft add-on manager built with FastAPI and pywebview
 
 ## Features
 
-- **Auto-Detection & Multi-Flavor Support:** Detects Retail (`_retail_`), Classic (`_classic_`), and Classic Era (`_classic_era_`) `Interface/AddOns` folders.
+- **Auto-Detection & Multi-Flavor Support:** Detects Retail (`_retail_`), Classic (`_classic_`), and WoW Forever (`_forever_`) `Interface/AddOns` folders.
 - **Pre-Download & Archive Security/Privacy Screening:**
   - Inspects GitHub repository metadata, trust signals, release download URLs, asset sizes, and repository file trees **before** downloading any `.zip` archive.
   - Inspects downloaded `.zip` archives in memory **before** extracting to `Interface/AddOns` (blocking zip-slip path traversal, zip bombs, executables/OS scripts, credential files, un-sandboxed OS calls, raw IP/webhook exfiltration URLs, and obfuscated Lua payloads, while flagging privacy-sensitive APIs for review).
