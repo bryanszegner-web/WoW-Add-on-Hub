@@ -1,5 +1,7 @@
 import concurrent.futures
 import csv
+import ctypes
+import inspect
 import io
 import json
 import os
@@ -25,8 +27,19 @@ from typing import Dict, List, Optional
 import uvicorn
 import webview
 from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel
+
+from src.screener import AddonSecurityScreener, ScreeningReport, validate_repo_slug
+
+
+def get_resource_path(relative_path: str) -> Path:
+    base_dir = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    return base_dir / relative_path
+
+
+ICON_PNG_PATH = get_resource_path("assets/icon.png")
+ICON_ICO_PATH = get_resource_path("assets/icon.ico")
 
 
 def get_app_data_dir() -> Path:
@@ -91,24 +104,27 @@ def detect_wow_installations() -> Dict[str, str]:
             pass
 
         bnet_config = Path(os.getenv("APPDATA", "")) / "Battle.net" / "Battle.net.config"
-        if bnet_config.is_file():
-            try:
+        try:
+            if bnet_config.is_file():
                 cfg = json.loads(bnet_config.read_text(encoding="utf-8", errors="ignore"))
                 default_install = cfg.get("Client", {}).get("Install", {}).get("DefaultInstallPath")
                 if default_install:
                     candidate_roots.append(Path(default_install) / "World of Warcraft")
-            except Exception:
-                pass
+        except Exception:
+            pass
 
         for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
             drive = Path(f"{letter}:/")
-            if drive.exists():
-                candidate_roots.extend([
-                    drive / "Program Files (x86)" / "World of Warcraft",
-                    drive / "Program Files" / "World of Warcraft",
-                    drive / "Games" / "World of Warcraft",
-                    drive / "World of Warcraft",
-                ])
+            try:
+                if drive.exists():
+                    candidate_roots.extend([
+                        drive / "Program Files (x86)" / "World of Warcraft",
+                        drive / "Program Files" / "World of Warcraft",
+                        drive / "Games" / "World of Warcraft",
+                        drive / "World of Warcraft",
+                    ])
+            except OSError:
+                continue
     elif system == "Darwin":
         candidate_roots.extend([
             Path("/Applications/World of Warcraft"),
@@ -118,15 +134,18 @@ def detect_wow_installations() -> Dict[str, str]:
 
     detected: Dict[str, str] = {}
     for root in candidate_roots:
-        if not root.is_dir():
-            continue
-        base_wow = root.parent if root.name in FLAVOR_DIRS.values() else root
-        for flavor_key, folder_name in FLAVOR_DIRS.items():
-            if flavor_key in detected:
+        try:
+            if not root.is_dir():
                 continue
-            addons_dir = base_wow / folder_name / "Interface" / "AddOns"
-            if addons_dir.is_dir():
-                detected[flavor_key] = str(addons_dir)
+            base_wow = root.parent if root.name in FLAVOR_DIRS.values() else root
+            for flavor_key, folder_name in FLAVOR_DIRS.items():
+                if flavor_key in detected:
+                    continue
+                addons_dir = base_wow / folder_name / "Interface" / "AddOns"
+                if addons_dir.is_dir():
+                    detected[flavor_key] = str(addons_dir)
+        except OSError:
+            continue
 
     return detected
 
@@ -242,12 +261,13 @@ class LocalCatalogProvider(AddonSearchProvider):
         return len(rows)
 
     def search(self, query: str, flavor: str = "retail", limit: int = 15) -> List[AddonListing]:
-        clean_q = re.sub(r"[^\w\s-]", "", query).strip()
-        if not clean_q:
+        tokens = re.findall(r"[A-Za-z0-9_]+", query)
+        if not tokens:
             return []
+        fts_query = " ".join(f'"{tok}"*' for tok in tokens)
         cursor = self.conn.execute(
             "SELECT provider_id, name, author, summary FROM addons_fts WHERE addons_fts MATCH ? LIMIT ?",
-            (f"{clean_q}*", limit),
+            (fts_query, limit),
         )
         return [
             AddonListing(
@@ -324,6 +344,18 @@ class AddonDirectoryEngine:
         return results
 
 
+class SecurityScreeningError(Exception):
+    def __init__(self, report: ScreeningReport):
+        self.report = report
+        super().__init__(report.summary)
+
+
+class ScreeningConfirmationRequired(Exception):
+    def __init__(self, report: ScreeningReport):
+        self.report = report
+        super().__init__(report.summary)
+
+
 class GitHubAddonUpdater:
     def __init__(self, conn: sqlite3.Connection, token: Optional[str] = None):
         self.conn = conn
@@ -333,6 +365,7 @@ class GitHubAddonUpdater:
         }
         if token:
             self.headers["Authorization"] = f"Bearer {token}"
+        self.screener = AddonSecurityScreener(headers=self.headers, http_get_json=self._get_json)
 
     def _get_json(self, url: str) -> Dict:
         req = urllib.request.Request(url, headers=self.headers)
@@ -354,6 +387,7 @@ class GitHubAddonUpdater:
         return zips[0]
 
     def get_latest_release(self, repo: str, flavor: str = "retail") -> Dict:
+        repo = validate_repo_slug(repo)
         url = f"https://api.github.com/repos/{repo}/releases/latest"
         release = self._get_json(url)
         asset = self._select_asset(release.get("assets", []), flavor)
@@ -363,8 +397,15 @@ class GitHubAddonUpdater:
             "repo": repo,
             "version": release.get("tag_name", "0.0.0"),
             "asset_name": asset["name"],
+            "asset_size": asset.get("size", 0),
             "download_url": asset["browser_download_url"],
         }
+
+    def screen_repo(self, repo: str, flavor: str = "retail") -> ScreeningReport:
+        release = self.get_latest_release(repo, flavor=flavor)
+        report = self.screener.screen_github_repo(repo, release_info=release)
+        report.trust_signals["latest_version"] = release["version"]
+        return report
 
     def check_all_updates(self, addons_path: str, flavor: str = "retail") -> List[Dict]:
         cursor = self.conn.execute(
@@ -399,28 +440,50 @@ class GitHubAddonUpdater:
 
         return updates_available
 
-    def install_repo(self, repo: str, addons_path: str, flavor: str = "retail") -> Dict:
+    def install_repo(self, repo: str, addons_path: str, flavor: str = "retail", force: bool = False) -> Dict:
+        repo = validate_repo_slug(repo)
         target_root = Path(addons_path)
         if not target_root.is_dir():
             raise FileNotFoundError(f"WoW AddOns directory does not exist: {addons_path}")
 
         release = self.get_latest_release(repo, flavor=flavor)
+
+        # Stage 1: Screen repository & release metadata BEFORE downloading archive bytes
+        pre_report = self.screener.screen_github_repo(repo, release_info=release)
+        if pre_report.verdict == "BLOCKED":
+            raise SecurityScreeningError(pre_report)
+        if pre_report.requires_confirmation and not force:
+            raise ScreeningConfirmationRequired(pre_report)
+
         req = urllib.request.Request(release["download_url"], headers={"User-Agent": self.headers["User-Agent"]})
         with urllib.request.urlopen(req, timeout=30) as resp:
-            zip_bytes = resp.read()
+            zip_bytes = resp.read(100 * 1024 * 1024 + 1)
 
+        # Stage 2: Screen archive contents in memory BEFORE extracting to disk
+        archive_report = self.screener.screen_zip_bytes(repo, zip_bytes)
+        if archive_report.verdict == "BLOCKED":
+            raise SecurityScreeningError(archive_report)
+        if archive_report.requires_confirmation and not force:
+            raise ScreeningConfirmationRequired(archive_report)
+
+        resolved_root = target_root.resolve()
         installed_folders: List[str] = []
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp_path = Path(tmp_dir)
             with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
                 zf.extractall(tmp_path)
 
-            extracted_dirs = [d for d in tmp_path.iterdir() if d.is_dir()]
+            extracted_dirs = [
+                d for d in tmp_path.iterdir()
+                if d.is_dir() and not d.name.startswith("Blizzard_") and d.name != "__MACOSX"
+            ]
             if not extracted_dirs:
                 raise ValueError("Zip archive contained no top-level add-on folders.")
 
             for src_dir in extracted_dirs:
-                dest_dir = target_root / src_dir.name
+                dest_dir = (target_root / src_dir.name).resolve()
+                if dest_dir.parent != resolved_root:
+                    raise ValueError(f"Unsafe extraction destination rejected: {src_dir.name}")
                 if dest_dir.exists():
                     shutil.rmtree(dest_dir)
                 shutil.move(str(src_dir), str(dest_dir))
@@ -443,6 +506,7 @@ class GitHubAddonUpdater:
             "repo": repo,
             "version": release["version"],
             "installed_folders": installed_folders,
+            "screening": archive_report.to_dict(),
         }
 
 
@@ -484,15 +548,28 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="WoW Add-on Hub", version="1.2.0", lifespan=lifespan)
 
 
+class ScreenRequest(BaseModel):
+    repo: str
+    flavor: str = "retail"
+
+
 class InstallRequest(BaseModel):
     repo: str
     addons_path: str
     flavor: str = "retail"
+    force: bool = False
 
 
 class BatchUpdateRequest(BaseModel):
     addons_path: str
     flavor: str = "retail"
+
+
+@app.get("/assets/icon.png")
+def get_app_icon():
+    if not ICON_PNG_PATH.is_file():
+        raise HTTPException(status_code=404, detail="App icon not found.")
+    return FileResponse(str(ICON_PNG_PATH), media_type="image/png")
 
 
 @app.get("/api/detect-paths")
@@ -508,9 +585,13 @@ def list_installed_addons(addons_path: str = Query(...), flavor: str = Query("re
         (addons_path,),
     )
     tracked = {row[0]: {"repo": row[1], "tracked_version": row[2]} for row in cursor.fetchall()}
+    repo_counts: Dict[str, int] = {}
+    for meta in tracked.values():
+        repo_counts[meta["repo"]] = repo_counts.get(meta["repo"], 0) + 1
     for addon in scanned:
         meta = tracked.get(addon["folder_name"])
         addon["github_repo"] = meta["repo"] if meta else None
+        addon["repo_folder_count"] = repo_counts.get(meta["repo"], 1) if meta else 0
     return {"addons_path": addons_path, "count": len(scanned), "addons": scanned}
 
 
@@ -539,11 +620,37 @@ def search_addons(q: str = Query(..., min_length=2), flavor: str = Query("retail
     return {"query": q, "results": [asdict(item) for item in listings]}
 
 
+@app.post("/api/screen")
+def screen_addon(payload: ScreenRequest):
+    try:
+        report = updater_service.screen_repo(payload.repo, flavor=payload.flavor)
+        return report.to_dict()
+    except urllib.error.HTTPError as err:
+        raise HTTPException(status_code=err.code, detail=f"GitHub API error: {err.reason}")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
 @app.post("/api/install")
 def install_addon(payload: InstallRequest):
     try:
-        result = updater_service.install_repo(payload.repo, payload.addons_path, payload.flavor)
+        result = updater_service.install_repo(
+            payload.repo,
+            payload.addons_path,
+            payload.flavor,
+            force=payload.force,
+        )
         return {"status": "installed", **result}
+    except SecurityScreeningError as err:
+        return JSONResponse(
+            status_code=403,
+            content={"detail": err.report.summary, "report": err.report.to_dict()},
+        )
+    except ScreeningConfirmationRequired as err:
+        return JSONResponse(
+            status_code=409,
+            content={"detail": err.report.summary, "report": err.report.to_dict()},
+        )
     except urllib.error.HTTPError as err:
         raise HTTPException(status_code=err.code, detail=f"GitHub API error: {err.reason}")
     except Exception as exc:
@@ -551,17 +658,70 @@ def install_addon(payload: InstallRequest):
 
 
 @app.delete("/api/uninstall/{folder_name}")
-def uninstall_addon(folder_name: str, addons_path: str = Query(...)):
-    target = Path(addons_path) / folder_name
-    if not target.is_dir():
-        raise HTTPException(status_code=404, detail="Add-on folder not found.")
-    shutil.rmtree(target)
-    with db_conn:
-        db_conn.execute(
-            "DELETE FROM installed_registry WHERE addons_path = ? AND folder_name = ?",
+def uninstall_addon(
+    folder_name: str,
+    addons_path: str = Query(...),
+    remove_siblings: bool = Query(False),
+):
+    if (
+        not folder_name
+        or folder_name in {".", ".."}
+        or "/" in folder_name
+        or "\\" in folder_name
+        or "\x00" in folder_name
+        or folder_name.startswith("Blizzard_")
+    ):
+        raise HTTPException(status_code=400, detail="Invalid add-on folder name.")
+
+    addons_root = Path(addons_path)
+    if not addons_root.is_dir():
+        raise HTTPException(status_code=404, detail="AddOns directory not found.")
+    resolved_root = addons_root.resolve()
+
+    folders_to_remove = [folder_name]
+    if remove_siblings:
+        row = db_conn.execute(
+            "SELECT repo FROM installed_registry WHERE addons_path = ? AND folder_name = ?",
             (addons_path, folder_name),
-        )
-    return {"status": "removed", "folder_name": folder_name}
+        ).fetchone()
+        if row:
+            sibling_rows = db_conn.execute(
+                "SELECT folder_name FROM installed_registry WHERE addons_path = ? AND repo = ?",
+                (addons_path, row[0]),
+            ).fetchall()
+            for (sib_name,) in sibling_rows:
+                if (
+                    sib_name not in folders_to_remove
+                    and not sib_name.startswith("Blizzard_")
+                    and "/" not in sib_name
+                    and "\\" not in sib_name
+                ):
+                    folders_to_remove.append(sib_name)
+
+    primary_target = (addons_root / folder_name).resolve()
+    if primary_target.parent != resolved_root or not primary_target.is_dir():
+        raise HTTPException(status_code=404, detail="Add-on folder not found.")
+
+    removed_folders: List[str] = []
+    for fname in folders_to_remove:
+        target = (addons_root / fname).resolve()
+        if target.parent != resolved_root:
+            continue
+        if target.is_dir():
+            shutil.rmtree(target)
+            removed_folders.append(fname)
+
+    with db_conn:
+        for fname in folders_to_remove:
+            db_conn.execute(
+                "DELETE FROM installed_registry WHERE addons_path = ? AND folder_name = ?",
+                (addons_path, fname),
+            )
+    return {
+        "status": "removed",
+        "folder_name": folder_name,
+        "removed_folders": removed_folders,
+    }
 
 
 DASHBOARD_HTML = """<!DOCTYPE html>
@@ -569,11 +729,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <title>WoW Add-on Hub</title>
+  <link rel="icon" type="image/png" href="/assets/icon.png" />
   <style>
     * { box-sizing: border-box; }
     body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 20px; user-select: none; }
     .container { max-width: 1020px; margin: 0 auto; }
     .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; border-bottom: 1px solid #1e293b; padding-bottom: 12px; }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .brand img { width: 32px; height: 32px; border-radius: 50%; }
     h1 { color: #38bdf8; margin: 0; font-size: 22px; }
     .bar { display: flex; gap: 8px; margin-bottom: 12px; }
     input, select, button { padding: 9px 14px; border-radius: 6px; border: 1px solid #334155; background: #1e293b; color: #f8fafc; font-size: 13px; }
@@ -581,19 +744,36 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     button { background: #0284c7; border: none; cursor: pointer; font-weight: 600; }
     button:hover { background: #0369a1; }
     button.success { background: #16a34a; }
+    button.warning { background: #d97706; }
     button.danger { background: #dc2626; }
     button.secondary { background: #334155; }
+    .actions { display: flex; gap: 6px; flex-shrink: 0; }
     .card { background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 12px 16px; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; gap: 12px; }
     .meta { font-size: 12px; color: #94a3b8; margin-top: 4px; user-select: text; }
     .badge { background: #334155; padding: 2px 8px; border-radius: 4px; font-size: 11px; margin-left: 6px; }
     .badge.update { background: #16a34a; color: #fff; }
+    .badge.safe { background: #16a34a; color: #fff; }
+    .badge.caution { background: #d97706; color: #fff; }
+    .badge.blocked { background: #dc2626; color: #fff; }
     #status { margin-bottom: 12px; color: #38bdf8; font-size: 13px; min-height: 18px; }
+    .modal-backdrop { position: fixed; inset: 0; background: rgba(2, 6, 23, 0.78); display: none; align-items: center; justify-content: center; padding: 20px; z-index: 50; }
+    .modal-backdrop.open { display: flex; }
+    .modal { background: #1e293b; border: 1px solid #334155; border-radius: 10px; max-width: 620px; width: 100%; padding: 20px; box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5); }
+    .modal h2 { margin: 0 0 8px 0; font-size: 18px; color: #f8fafc; display: flex; align-items: center; gap: 8px; }
+    .modal-body { font-size: 13px; color: #cbd5e1; max-height: 55vh; overflow-y: auto; user-select: text; }
+    .finding { background: #0f172a; border-left: 3px solid #64748b; padding: 8px 10px; border-radius: 4px; margin: 6px 0; }
+    .finding.critical { border-left-color: #dc2626; }
+    .finding.warning { border-left-color: #d97706; }
+    .modal-footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
   </style>
 </head>
 <body>
   <div class="container">
     <div class="header">
-      <h1>WoW Add-on Hub</h1>
+      <div class="brand">
+        <img src="/assets/icon.png" alt="WoW Add-on Hub Logo" />
+        <h1>WoW Add-on Hub</h1>
+      </div>
       <div>
         <button onclick="loadInstalled()">My Add-ons</button>
         <button class="secondary" onclick="checkAllUpdates()">Check Updates</button>
@@ -616,12 +796,40 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <div id="status"></div>
     <div id="list"></div>
   </div>
+
+  <div id="modalBackdrop" class="modal-backdrop">
+    <div class="modal">
+      <h2 id="modalTitle"></h2>
+      <div id="modalBody" class="modal-body"></div>
+      <div id="modalFooter" class="modal-footer"></div>
+    </div>
+  </div>
+
   <script>
     let detectedPaths = {};
     let pendingUpdates = {};
     const statusEl = document.getElementById('status');
     const listEl = document.getElementById('list');
     const updateAllBtn = document.getElementById('updateAllBtn');
+    const modalBackdrop = document.getElementById('modalBackdrop');
+    const modalTitle = document.getElementById('modalTitle');
+    const modalBody = document.getElementById('modalBody');
+    const modalFooter = document.getElementById('modalFooter');
+
+    function escapeHtml(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function closeModal() {
+      modalBackdrop.classList.remove('open');
+      modalBody.innerHTML = '';
+      modalFooter.innerHTML = '';
+    }
 
     async function init() {
       const res = await fetch('/api/detect-paths');
@@ -674,14 +882,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         return `
           <div class="card">
             <div>
-              <strong>${a.title}</strong>
-              <span class="badge">v${a.version}</span>
-              ${upd ? `<span class="badge update">New: ${upd.latest_version}</span>` : ''}
-              <div class="meta">Folder: ${a.folder_name} | Author: ${a.author} ${a.github_repo ? '| Source: ' + a.github_repo : ''}</div>
+              <strong>${escapeHtml(a.title)}</strong>
+              <span class="badge">v${escapeHtml(a.version)}</span>
+              ${upd ? `<span class="badge update">New: ${escapeHtml(upd.latest_version)}</span>` : ''}
+              <div class="meta">Folder: ${escapeHtml(a.folder_name)} | Author: ${escapeHtml(a.author)} ${a.github_repo ? '| Source: ' + escapeHtml(a.github_repo) : ''}</div>
             </div>
-            <div>
-              ${upd ? `<button class="success" onclick="installRepo('${a.github_repo}')">Update</button>` : ''}
-              <button class="danger" onclick="removeAddon('${a.folder_name}')">Remove</button>
+            <div class="actions">
+              ${upd ? `<button class="success" onclick="screenAndInstall(${escapeHtml(JSON.stringify(a.github_repo))})">Update</button>` : ''}
+              <button class="danger" onclick="promptRemoveAddon(${escapeHtml(JSON.stringify(a.folder_name))}, ${Number(a.repo_folder_count || 0)}, ${escapeHtml(JSON.stringify(a.github_repo || ''))})">Remove</button>
             </div>
           </div>
         `;
@@ -711,7 +919,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     async function updateAll() {
-      statusEl.textContent = 'Updating all add-ons...';
+      statusEl.textContent = 'Screening & updating add-ons...';
       updateAllBtn.style.display = 'none';
       const res = await fetch('/api/update-all', {
         method: 'POST',
@@ -723,7 +931,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       });
       const data = await res.json();
       pendingUpdates = {};
-      statusEl.textContent = `Updated ${data.updated_count} add-on(s).`;
+      const errMsg = data.errors && data.errors.length ? ` (${data.errors.length} skipped/blocked)` : '';
+      statusEl.textContent = `Updated ${data.updated_count} add-on(s)${errMsg}.`;
       loadInstalled();
     }
 
@@ -738,26 +947,123 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       listEl.innerHTML = data.results.map(item => `
         <div class="card">
           <div>
-            <strong>${item.name}</strong> <span class="badge">${item.provider}</span>
-            <div class="meta">${item.install_target} — ${item.summary}</div>
+            <strong>${escapeHtml(item.name)}</strong> <span class="badge">${escapeHtml(item.provider)}</span>
+            <div class="meta">${escapeHtml(item.install_target)} — ${escapeHtml(item.summary)}</div>
           </div>
-          <button onclick="installRepo('${item.install_target}')">Install</button>
+          <div class="actions">
+            <button class="secondary" onclick="screenRepoOnly(${escapeHtml(JSON.stringify(item.install_target))})">Screen</button>
+            <button onclick="screenAndInstall(${escapeHtml(JSON.stringify(item.install_target))})">Install</button>
+          </div>
         </div>
       `).join('') || '<p>No matching add-ons found.</p>';
     }
 
-    async function installRepo(repo) {
-      statusEl.textContent = `Installing ${repo}...`;
+    function showScreeningModal(report, onConfirmInstall) {
+      const verdictClass = report.verdict === 'SAFE' ? 'safe' : (report.verdict === 'CAUTION' ? 'caution' : 'blocked');
+      modalTitle.innerHTML = `Security & Privacy Screen <span class="badge ${verdictClass}">${escapeHtml(report.verdict)}</span>`;
+
+      const ts = report.trust_signals || {};
+      const metaItems = [
+        `Repository: ${report.repo}`,
+        ts.latest_version ? `Version: ${ts.latest_version}` : null,
+        ts.stars !== undefined ? `Stars: ${ts.stars}` : null,
+        ts.age_days !== undefined ? `Repo Age: ${ts.age_days} days` : null,
+        ts.license ? `License: ${ts.license}` : null,
+        ts.tree_files_checked ? `Pre-download Tree Files Checked: ${ts.tree_files_checked}` : null,
+        ts.file_count ? `Archive Files Inspected: ${ts.file_count}` : null,
+      ].filter(Boolean);
+
+      const findingsHtml = (report.findings && report.findings.length)
+        ? report.findings.map(f => `
+            <div class="finding ${escapeHtml(f.severity)}">
+              <strong>[${escapeHtml(f.severity.toUpperCase())}] ${escapeHtml(f.category)}</strong><br/>
+              ${escapeHtml(f.message)}
+              ${f.detail ? `<div class="meta">${escapeHtml(f.detail)}</div>` : ''}
+            </div>
+          `).join('')
+        : '<div class="finding">No security or privacy issues detected.</div>';
+
+      modalBody.innerHTML = `
+        <p>${escapeHtml(report.summary)}</p>
+        <div class="meta" style="margin-bottom: 10px;">${escapeHtml(metaItems.join(' | '))}</div>
+        ${findingsHtml}
+      `;
+
+      modalFooter.innerHTML = '';
+      const closeBtn = document.createElement('button');
+      closeBtn.className = 'secondary';
+      closeBtn.textContent = report.verdict === 'BLOCKED' ? 'Close' : 'Cancel';
+      closeBtn.onclick = closeModal;
+      modalFooter.appendChild(closeBtn);
+
+      if (report.verdict !== 'BLOCKED' && onConfirmInstall) {
+        const confirmBtn = document.createElement('button');
+        confirmBtn.className = report.verdict === 'CAUTION' ? 'warning' : 'success';
+        confirmBtn.textContent = report.verdict === 'CAUTION' ? 'Proceed & Install Anyway' : 'Download & Install';
+        confirmBtn.onclick = () => {
+          closeModal();
+          onConfirmInstall(report.verdict === 'CAUTION');
+        };
+        modalFooter.appendChild(confirmBtn);
+      }
+
+      modalBackdrop.classList.add('open');
+    }
+
+    async function screenRepoOnly(repo) {
+      statusEl.textContent = `Running pre-download privacy & security screen for ${repo}...`;
+      const res = await fetch('/api/screen', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ repo, flavor: document.getElementById('flavor').value })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        statusEl.textContent = `Screening error: ${data.detail}`;
+        return;
+      }
+      statusEl.textContent = `Screen complete for ${repo}: ${data.verdict}`;
+      showScreeningModal(data, (force) => installRepo(repo, force));
+    }
+
+    async function screenAndInstall(repo) {
+      statusEl.textContent = `Screening ${repo} before download...`;
+      const screenRes = await fetch('/api/screen', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ repo, flavor: document.getElementById('flavor').value })
+      });
+      const report = await screenRes.json();
+      if (!screenRes.ok) {
+        statusEl.textContent = `Screening error: ${report.detail}`;
+        return;
+      }
+      if (report.verdict === 'BLOCKED' || report.requires_confirmation) {
+        statusEl.textContent = `${repo}: ${report.verdict}`;
+        showScreeningModal(report, (force) => installRepo(repo, force));
+        return;
+      }
+      await installRepo(repo, false);
+    }
+
+    async function installRepo(repo, force = false) {
+      statusEl.textContent = `Downloading, screening archive, and installing ${repo}...`;
       const res = await fetch('/api/install', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           repo,
           addons_path: document.getElementById('wowPath').value,
-          flavor: document.getElementById('flavor').value
+          flavor: document.getElementById('flavor').value,
+          force
         })
       });
       const data = await res.json();
+      if ((res.status === 403 || res.status === 409) && data.report) {
+        statusEl.textContent = data.detail;
+        showScreeningModal(data.report, (confirmedForce) => installRepo(repo, confirmedForce));
+        return;
+      }
       if (!res.ok) {
         statusEl.textContent = `Error: ${data.detail}`;
         return;
@@ -767,9 +1073,60 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       loadInstalled();
     }
 
-    async function removeAddon(folder) {
+    function promptRemoveAddon(folder, repoFolderCount, githubRepo) {
+      modalTitle.innerHTML = 'Remove Add-on';
+      const multiNote = repoFolderCount > 1
+        ? `<p>This add-on is part of <strong>${escapeHtml(githubRepo)}</strong> (${repoFolderCount} installed folders).</p>`
+        : '';
+      modalBody.innerHTML = `
+        <p>Remove <strong>${escapeHtml(folder)}</strong> from your World of Warcraft AddOns directory?</p>
+        ${multiNote}
+      `;
+      modalFooter.innerHTML = '';
+
+      const cancelBtn = document.createElement('button');
+      cancelBtn.className = 'secondary';
+      cancelBtn.textContent = 'Cancel';
+      cancelBtn.onclick = closeModal;
+      modalFooter.appendChild(cancelBtn);
+
+      if (repoFolderCount > 1) {
+        const removeAllBtn = document.createElement('button');
+        removeAllBtn.className = 'danger';
+        removeAllBtn.textContent = `Remove All (${repoFolderCount} Folders)`;
+        removeAllBtn.onclick = () => {
+          closeModal();
+          removeAddon(folder, true);
+        };
+        modalFooter.appendChild(removeAllBtn);
+      }
+
+      const removeOneBtn = document.createElement('button');
+      removeOneBtn.className = 'danger';
+      removeOneBtn.textContent = repoFolderCount > 1 ? 'Remove This Folder Only' : 'Remove Add-on';
+      removeOneBtn.onclick = () => {
+        closeModal();
+        removeAddon(folder, false);
+      };
+      modalFooter.appendChild(removeOneBtn);
+
+      modalBackdrop.classList.add('open');
+    }
+
+    async function removeAddon(folder, removeSiblings = false) {
       const path = encodeURIComponent(document.getElementById('wowPath').value);
-      await fetch(`/api/uninstall/${encodeURIComponent(folder)}?addons_path=${path}`, { method: 'DELETE' });
+      statusEl.textContent = `Removing ${folder}...`;
+      const res = await fetch(
+        `/api/uninstall/${encodeURIComponent(folder)}?addons_path=${path}&remove_siblings=${removeSiblings}`,
+        { method: 'DELETE' }
+      );
+      const data = await res.json();
+      if (!res.ok) {
+        statusEl.textContent = `Error removing add-on: ${data.detail}`;
+        return;
+      }
+      const removedList = (data.removed_folders || [folder]).join(', ');
+      statusEl.textContent = `Removed: ${removedList}`;
       loadInstalled();
     }
 
@@ -814,11 +1171,58 @@ def wait_for_server(port: int, timeout: float = 10.0) -> None:
             time.sleep(0.05)
 
 
+def apply_windows_app_icon(window_title: str) -> None:
+    if platform.system() != "Windows" or not ICON_ICO_PATH.is_file():
+        return
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.FindWindowW(None, window_title)
+        if not hwnd:
+            return
+        IMAGE_ICON = 1
+        LR_LOADFROMFILE = 0x00000010
+        WM_SETICON = 0x0080
+        ICON_SMALL = 0
+        ICON_BIG = 1
+        hicon_small = user32.LoadImageW(None, str(ICON_ICO_PATH), IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
+        hicon_big = user32.LoadImageW(None, str(ICON_ICO_PATH), IMAGE_ICON, 48, 48, LR_LOADFROMFILE)
+        if hicon_small:
+            user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, hicon_small)
+        if hicon_big:
+            user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, hicon_big)
+    except Exception:
+        pass
+
+
 if __name__ == "__main__":
+    if "--verify" in sys.argv:
+        if not ICON_PNG_PATH.is_file() or not ICON_ICO_PATH.is_file():
+            raise SystemExit("Bundled icon assets missing.")
+        port = find_free_port()
+        server_thread = threading.Thread(
+            target=uvicorn.run,
+            args=(app,),
+            kwargs={"host": "127.0.0.1", "port": port, "log_level": "warning"},
+            daemon=True,
+        )
+        server_thread.start()
+        wait_for_server(port)
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/detect-paths", timeout=5) as resp:
+            assert resp.status == 200
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/assets/icon.png", timeout=5) as resp:
+            assert resp.status == 200
+        os._exit(0)
+
     if sys.stdout is None:
         sys.stdout = open(os.devnull, "w")
     if sys.stderr is None:
         sys.stderr = open(os.devnull, "w")
+
+    if platform.system() == "Windows":
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("WoWAddonHub.Desktop.1.2")
+        except Exception:
+            pass
 
     port = find_free_port()
     server_thread = threading.Thread(
@@ -841,5 +1245,10 @@ if __name__ == "__main__":
         background_color="#0f172a",
     )
     bridge.window = window
+    window.events.shown += lambda: apply_windows_app_icon("WoW Add-on Hub")
     window.events.closed += lambda: os._exit(0)
-    webview.start()
+
+    start_kwargs = {}
+    if ICON_PNG_PATH.is_file() and "icon" in inspect.signature(webview.start).parameters:
+        start_kwargs["icon"] = str(ICON_PNG_PATH)
+    webview.start(**start_kwargs)
