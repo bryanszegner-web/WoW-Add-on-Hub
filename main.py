@@ -32,6 +32,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
 from src.app_updater import AppSelfUpdater
+from src.github_client import GitHubAPIClient, GitHubRateLimitError
 from src.preview import AddonPreviewService, normalize_repo_input
 from src.screener import AddonSecurityScreener, ScreeningReport, validate_repo_slug
 from src.version import APP_REPO, APP_VERSION
@@ -314,13 +315,14 @@ class LocalCatalogProvider(AddonSearchProvider):
 
 
 class GitHubSearchProvider(AddonSearchProvider):
-    def __init__(self, token: Optional[str] = None):
+    def __init__(self, token: Optional[str] = None, http_get_json=None):
         self.headers = {
             "Accept": "application/vnd.github+json",
             "User-Agent": "WoW-Addon-Hub/1.0",
         }
         if token:
             self.headers["Authorization"] = f"Bearer {token}"
+        self._http_get_json = http_get_json
 
     @property
     def provider_name(self) -> str:
@@ -350,9 +352,12 @@ class GitHubSearchProvider(AddonSearchProvider):
             "per_page": min(30, max(limit * 2, limit)) if strict else limit,
         })
         url = f"https://api.github.com/search/repositories?{params}"
-        req = urllib.request.Request(url, headers=self.headers)
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        if self._http_get_json is not None:
+            data = self._http_get_json(url)
+        else:
+            req = urllib.request.Request(url, headers=self.headers)
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
 
         results: List[AddonListing] = []
         for item in data.get("items", []):
@@ -387,6 +392,7 @@ class GitHubSearchProvider(AddonSearchProvider):
 class AddonDirectoryEngine:
     def __init__(self):
         self.providers: List[AddonSearchProvider] = []
+        self.last_warning: Optional[str] = None
 
     def register_provider(self, provider: AddonSearchProvider) -> None:
         self.providers.append(provider)
@@ -400,6 +406,7 @@ class AddonDirectoryEngine:
     ) -> List[AddonListing]:
         results: List[AddonListing] = []
         seen = set()
+        self.last_warning = None
         for provider in self.providers:
             try:
                 for hit in provider.search(query=query, flavor=flavor, limit=limit_per_provider, strict=strict):
@@ -407,6 +414,8 @@ class AddonDirectoryEngine:
                     if key not in seen:
                         seen.add(key)
                         results.append(hit)
+            except GitHubRateLimitError as exc:
+                self.last_warning = str(exc)
             except Exception as exc:
                 print(f"[Directory Warning] {provider.provider_name}: {exc}")
         return results
@@ -425,7 +434,7 @@ class ScreeningConfirmationRequired(Exception):
 
 
 class GitHubAddonUpdater:
-    def __init__(self, conn: sqlite3.Connection, token: Optional[str] = None):
+    def __init__(self, conn: sqlite3.Connection, token: Optional[str] = None, http_get_json=None):
         self.conn = conn
         self.headers = {
             "Accept": "application/vnd.github+json",
@@ -433,9 +442,12 @@ class GitHubAddonUpdater:
         }
         if token:
             self.headers["Authorization"] = f"Bearer {token}"
+        self._custom_get_json = http_get_json
         self.screener = AddonSecurityScreener(headers=self.headers, http_get_json=self._get_json)
 
     def _get_json(self, url: str) -> Dict:
+        if self._custom_get_json is not None:
+            return self._custom_get_json(url)
         req = urllib.request.Request(url, headers=self.headers)
         with urllib.request.urlopen(req, timeout=15) as resp:
             return json.loads(resp.read().decode("utf-8"))
@@ -679,14 +691,36 @@ with db_conn:
             PRIMARY KEY (addons_path, folder_name)
         )
     """)
+    db_conn.execute("""
+        CREATE TABLE IF NOT EXISTS app_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT
+        )
+    """)
 
+saved_token_row = db_conn.execute("SELECT value FROM app_settings WHERE key = 'github_token'").fetchone()
+active_token = (saved_token_row[0] if saved_token_row and saved_token_row[0] else GITHUB_TOKEN) or None
+
+github_client = GitHubAPIClient(db_conn, token=active_token)
 catalog_provider = LocalCatalogProvider(db_conn)
 directory_engine = AddonDirectoryEngine()
 directory_engine.register_provider(catalog_provider)
-directory_engine.register_provider(GitHubSearchProvider(token=GITHUB_TOKEN))
-updater_service = GitHubAddonUpdater(db_conn, token=GITHUB_TOKEN)
-preview_service = AddonPreviewService(headers=updater_service.headers)
-app_updater = AppSelfUpdater(repo=APP_REPO, current_version=APP_VERSION, token=GITHUB_TOKEN)
+directory_engine.register_provider(
+    GitHubSearchProvider(
+        token=active_token,
+        http_get_json=lambda u: github_client.get_json(u, ttl_seconds=600),
+    )
+)
+updater_service = GitHubAddonUpdater(
+    db_conn,
+    token=active_token,
+    http_get_json=lambda u: github_client.get_json(u, ttl_seconds=900),
+)
+preview_service = AddonPreviewService(
+    headers=github_client.get_headers(),
+    http_get_json=lambda u: github_client.get_json(u, ttl_seconds=1800),
+)
+app_updater = AppSelfUpdater(repo=APP_REPO, current_version=APP_VERSION, token=active_token)
 DETECTED_PATHS = detect_wow_installations()
 
 
@@ -736,11 +770,57 @@ class LinkRepoRequest(BaseModel):
     flavor: str = "retail"
 
 
+class SettingsRequest(BaseModel):
+    github_token: Optional[str] = None
+
+
 @app.get("/assets/icon.png")
 def get_app_icon():
     if not ICON_PNG_PATH.is_file():
         raise HTTPException(status_code=404, detail="App icon not found.")
     return FileResponse(str(ICON_PNG_PATH), media_type="image/png")
+
+
+@app.get("/api/settings")
+def get_settings():
+    return {
+        "rate_limit": github_client.get_rate_limit_status(),
+    }
+
+
+@app.post("/api/settings")
+def save_settings(payload: SettingsRequest):
+    token_val = (payload.github_token or "").strip()
+    with db_conn:
+        if token_val:
+            db_conn.execute(
+                """
+                INSERT INTO app_settings (key, value) VALUES ('github_token', ?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                """,
+                (token_val,),
+            )
+        else:
+            db_conn.execute("DELETE FROM app_settings WHERE key = 'github_token'")
+
+    github_client.set_token(token_val or None)
+    app_updater.headers = github_client.get_headers()
+    preview_service.headers = github_client.get_headers()
+    if token_val:
+        try:
+            github_client.get_json("https://api.github.com/rate_limit", ttl_seconds=0)
+        except Exception:
+            pass
+    return {
+        "status": "saved",
+        "rate_limit": github_client.get_rate_limit_status(),
+    }
+
+
+@app.post("/api/cache/clear")
+def clear_api_cache():
+    github_client.clear_cache()
+    return {"status": "cleared"}
 
 
 @app.get("/api/app-update")
@@ -821,13 +901,22 @@ def search_addons(
     strict: bool = Query(True),
 ):
     listings = directory_engine.search_all(query=q, flavor=flavor, strict=strict)
-    return {"query": q, "flavor": flavor, "strict": strict, "results": [asdict(item) for item in listings]}
+    return {
+        "query": q,
+        "flavor": flavor,
+        "strict": strict,
+        "results": [asdict(item) for item in listings],
+        "warning": directory_engine.last_warning,
+        "rate_limit": github_client.get_rate_limit_status(),
+    }
 
 
 @app.get("/api/preview")
 def preview_addon(repo: str = Query(...)):
     try:
         return preview_service.get_preview(repo)
+    except GitHubRateLimitError as err:
+        raise HTTPException(status_code=429, detail=str(err))
     except urllib.error.HTTPError as err:
         raise HTTPException(status_code=err.code, detail=f"GitHub API error: {err.reason}")
     except Exception as exc:
@@ -839,6 +928,8 @@ def screen_addon(payload: ScreenRequest):
     try:
         report = updater_service.screen_repo(payload.repo, flavor=payload.flavor)
         return report.to_dict()
+    except GitHubRateLimitError as err:
+        raise HTTPException(status_code=429, detail=str(err))
     except urllib.error.HTTPError as err:
         raise HTTPException(status_code=err.code, detail=f"GitHub API error: {err.reason}")
     except Exception as exc:
@@ -865,6 +956,8 @@ def install_addon(payload: InstallRequest):
             status_code=409,
             content={"detail": err.report.summary, "report": err.report.to_dict()},
         )
+    except GitHubRateLimitError as err:
+        raise HTTPException(status_code=429, detail=str(err))
     except urllib.error.HTTPError as err:
         raise HTTPException(status_code=err.code, detail=f"GitHub API error: {err.reason}")
     except Exception as exc:
@@ -1065,6 +1158,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <button onclick="loadInstalled()">My Add-ons</button>
         <button class="secondary" onclick="openManualModal()">Manual Add-on</button>
         <button class="secondary" onclick="checkAllUpdates()">Check Updates</button>
+        <button class="secondary" onclick="openSettingsModal()">Settings</button>
         <button id="updateAllBtn" class="success" style="display:none;" onclick="updateAll()">Update All</button>
       </div>
     </div>
@@ -1317,7 +1411,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const res = await fetch(`/api/search?q=${q}&flavor=${flavor}&strict=${strict}`);
       const data = await res.json();
       const modeNote = strict ? `${flavorLabel} only` : 'All flavors';
-      statusEl.textContent = `Search Results (${data.results.length} — ${modeNote})`;
+      const warnNote = data.warning ? ` | ${data.warning}` : '';
+      statusEl.textContent = `Search Results (${data.results.length} — ${modeNote})${warnNote}`;
       listEl.innerHTML = data.results.map(item => {
         const flavorBadges = (item.flavors && item.flavors.length)
           ? item.flavors.map(f => `<span class="badge">${escapeHtml(f)}</span>`).join('')
@@ -1409,8 +1504,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const notesHtml = notesText
         ? `<div style="margin-top:10px;"><strong>Overview & Release Notes:</strong><div class="pre-text">${escapeHtml(notesText)}</div></div>`
         : '';
+      const rateNoticeHtml = data.rate_limited
+        ? `<div class="finding warning"><strong>GitHub API Rate-Limit Fallback:</strong> ${escapeHtml(data.rate_limit_notice || '')}</div>`
+        : '';
 
       modalBody.innerHTML = `
+        ${rateNoticeHtml}
         <p>${escapeHtml(data.description)}</p>
         <div class="meta">${escapeHtml(metaLine)}</div>
         ${galleryHtml}
@@ -1596,6 +1695,78 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       };
       modalFooter.appendChild(saveBtn);
       modalBackdrop.classList.add('open');
+    }
+
+    async function openSettingsModal() {
+      const res = await fetch('/api/settings');
+      const data = await res.json();
+      const rl = data.rate_limit || {};
+      const limitInfo = rl.has_token
+        ? `Authenticated (${rl.limit || 5000} req/hr${rl.remaining !== null && rl.remaining !== undefined ? ', ' + rl.remaining + ' remaining' : ''})`
+        : `Unauthenticated (${rl.limit || 60} req/hr${rl.remaining !== null && rl.remaining !== undefined ? ', ' + rl.remaining + ' remaining' : ''}${rl.reset_time_local ? ', resets at ' + rl.reset_time_local : ''})`;
+
+      modalTitle.innerHTML = 'Settings &amp; GitHub API Quota';
+      modalBody.innerHTML = `
+        <div class="section-box">
+          <h3>GitHub API Rate Limit</h3>
+          <div class="meta" style="margin-bottom:8px;">Current status: <strong>${escapeHtml(limitInfo)}</strong></div>
+          <div class="meta" style="margin-bottom:8px;">Optional: paste a GitHub Personal Access Token (no repo scopes needed for public read access) to raise your limit from 60 to 5,000 requests/hour.</div>
+          <input id="settingsTokenInput" type="password" class="path" style="width:100%;" placeholder="${rl.has_token ? 'Token saved (enter new token to replace, or leave blank & click Clear)' : 'ghp_... or github_pat_...'}" />
+        </div>
+        <div class="section-box">
+          <h3>Local API Cache</h3>
+          <div class="meta" style="margin-bottom:8px;">Preview, release, and repo tree metadata are cached locally to avoid hitting GitHub rate limits.</div>
+          <button class="secondary" onclick="clearApiCache()">Clear Cached Metadata</button>
+        </div>
+      `;
+      modalFooter.innerHTML = '';
+
+      const cancelBtn = document.createElement('button');
+      cancelBtn.className = 'secondary';
+      cancelBtn.textContent = 'Close';
+      cancelBtn.onclick = closeModal;
+      modalFooter.appendChild(cancelBtn);
+
+      if (rl.has_token) {
+        const clearBtn = document.createElement('button');
+        clearBtn.className = 'danger';
+        clearBtn.textContent = 'Clear Token';
+        clearBtn.onclick = () => saveTokenSetting('');
+        modalFooter.appendChild(clearBtn);
+      }
+
+      const saveBtn = document.createElement('button');
+      saveBtn.className = 'success';
+      saveBtn.textContent = 'Save Token';
+      saveBtn.onclick = () => {
+        const val = document.getElementById('settingsTokenInput').value.trim();
+        if (!val) {
+          statusEl.textContent = 'Enter a GitHub token or click Clear Token.';
+          return;
+        }
+        saveTokenSetting(val);
+      };
+      modalFooter.appendChild(saveBtn);
+      modalBackdrop.classList.add('open');
+    }
+
+    async function saveTokenSetting(token) {
+      closeModal();
+      const res = await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ github_token: token }),
+      });
+      const data = await res.json();
+      const rl = data.rate_limit || {};
+      statusEl.textContent = rl.has_token
+        ? `GitHub token saved (${rl.remaining ?? rl.limit}/${rl.limit} req/hr).`
+        : 'GitHub token cleared (60 req/hr unauthenticated).';
+    }
+
+    async function clearApiCache() {
+      await fetch('/api/cache/clear', { method: 'POST' });
+      statusEl.textContent = 'Local GitHub API cache cleared.';
     }
 
     function showScreeningModal(report, onConfirmInstall) {

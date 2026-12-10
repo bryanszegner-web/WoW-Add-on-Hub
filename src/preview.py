@@ -11,6 +11,7 @@ import urllib.parse
 import urllib.request
 from typing import Callable, Dict, List, Optional
 
+from src.github_client import GitHubRateLimitError
 from src.screener import validate_repo_slug
 
 MD_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
@@ -157,12 +158,14 @@ class AddonPreviewService:
         self,
         headers: Optional[Dict[str, str]] = None,
         http_get_bytes: Optional[Callable[[str], bytes]] = None,
+        http_get_json: Optional[Callable[[str], Dict]] = None,
     ):
         self.headers = headers or {
             "Accept": "application/vnd.github+json",
             "User-Agent": "WoW-Addon-Hub/1.0",
         }
         self._http_get_bytes = http_get_bytes or self._default_get_bytes
+        self._custom_get_json = http_get_json
 
     def _default_get_bytes(self, url: str) -> bytes:
         req = urllib.request.Request(url, headers=self.headers)
@@ -170,14 +173,62 @@ class AddonPreviewService:
             return resp.read(2 * 1024 * 1024)
 
     def _get_json(self, url: str) -> Dict:
+        if self._custom_get_json is not None:
+            return self._custom_get_json(url)
         return json.loads(self._http_get_bytes(url).decode("utf-8", errors="replace"))
+
+    def _fetch_raw_readme(self, repo: str, branches: tuple) -> tuple:
+        for branch in branches:
+            for filename in ("README.md", "readme.md", "Readme.md"):
+                raw_url = f"https://raw.githubusercontent.com/{repo}/{urllib.parse.quote(branch)}/{filename}"
+                try:
+                    text = self._http_get_bytes(raw_url).decode("utf-8", errors="replace")
+                    if text.strip():
+                        return text, ("main" if branch == "HEAD" else branch)
+                except Exception:
+                    continue
+        return "", "main"
 
     def get_preview(self, repo_input: str) -> Dict:
         repo = normalize_repo_input(repo_input)
+        rate_limit_notice = ""
+        meta: Dict = {}
         try:
             meta = self._get_json(f"https://api.github.com/repos/{repo}")
+        except GitHubRateLimitError as err:
+            rate_limit_notice = str(err)
         except urllib.error.HTTPError as err:
-            raise ValueError(f"Unable to load repository {repo}: HTTP {err.code} {err.reason}") from err
+            if err.code in (403, 429):
+                rate_limit_notice = f"GitHub API rate limit reached (HTTP {err.code}). Showing README fallback preview."
+            else:
+                raise ValueError(f"Unable to load repository {repo}: HTTP {err.code} {err.reason}") from err
+
+        if rate_limit_notice:
+            readme_text, branch_guess = self._fetch_raw_readme(repo, ("HEAD", "main", "master"))
+            images = _extract_images_from_markdown(readme_text, repo, branch_guess, "readme")
+            if not readme_text and not images:
+                raise ValueError(rate_limit_notice)
+            owner, repo_name = repo.split("/", 1)
+            return {
+                "repo": repo,
+                "name": repo_name,
+                "author": owner,
+                "description": rate_limit_notice,
+                "html_url": f"https://github.com/{repo}",
+                "homepage": "",
+                "stars": 0,
+                "forks": 0,
+                "license": "",
+                "topics": [],
+                "latest_version": "",
+                "has_zip_release": True,
+                "release_notes": "",
+                "readme_excerpt": _summarize_markdown(readme_text, max_chars=800),
+                "toc_manifests": [],
+                "images": images[:12],
+                "rate_limited": True,
+                "rate_limit_notice": rate_limit_notice,
+            }
 
         default_branch = meta.get("default_branch") or "main"
         release_info: Dict = {}
@@ -186,15 +237,17 @@ class AddonPreviewService:
         except Exception:
             release_info = {}
 
-        readme_text = ""
-        try:
-            readme_meta = self._get_json(f"https://api.github.com/repos/{repo}/readme")
-            if readme_meta.get("encoding") == "base64" and readme_meta.get("content"):
-                readme_text = base64.b64decode(readme_meta["content"]).decode("utf-8", errors="replace")
-            elif readme_meta.get("download_url"):
-                readme_text = self._http_get_bytes(readme_meta["download_url"]).decode("utf-8", errors="replace")
-        except Exception:
-            readme_text = ""
+        # Prefer raw.githubusercontent.com for README (does not consume 60/hr api.github.com quota)
+        readme_text, _ = self._fetch_raw_readme(repo, (default_branch,))
+        if not readme_text:
+            try:
+                readme_meta = self._get_json(f"https://api.github.com/repos/{repo}/readme")
+                if readme_meta.get("encoding") == "base64" and readme_meta.get("content"):
+                    readme_text = base64.b64decode(readme_meta["content"]).decode("utf-8", errors="replace")
+                elif readme_meta.get("download_url"):
+                    readme_text = self._http_get_bytes(readme_meta["download_url"]).decode("utf-8", errors="replace")
+            except Exception:
+                readme_text = ""
 
         images: List[Dict[str, str]] = []
         seen_urls = set()

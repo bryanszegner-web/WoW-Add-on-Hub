@@ -15,6 +15,7 @@ a = Analysis(
     ],
     hiddenimports=[
         "src.app_updater",
+        "src.github_client",
         "src.preview",
         "src.screener",
         "src.version",

@@ -331,6 +331,7 @@ def test_fastapi_screening_install_and_uninstall(monkeypatch):
                     assert not (addons_dir / "MultiCore").exists()
 
                 # Caution (0 stars, 0 forks) asks for confirmation (409) when force=False, installs when force=True
+                main.github_client.clear_cache()
                 with patch("urllib.request.urlopen", side_effect=make_fake_urlopen(stars=0, forks=0)):
                     caut = client.post("/api/install", json={
                         "repo": "dev/Multi",
@@ -642,6 +643,98 @@ def test_preview_gallery_and_manual_install_and_linking(monkeypatch):
                 assert relink_res.status_code == 200
                 assert relink_res.json()["repo"] == "alice/MyHud"
                 assert relink_res.json()["installed_version"] == "2.1.0"
+
+
+def test_github_cache_rate_limit_fallback_and_settings(monkeypatch):
+    import sqlite3
+    import urllib.error
+    from email.message import Message
+    from src.github_client import GitHubAPIClient, GitHubRateLimitError
+    from src.preview import AddonPreviewService
+
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    gh = GitHubAPIClient(conn)
+
+    calls = {"count": 0}
+
+    class FakeResp:
+        def __init__(self, payload: bytes):
+            self._payload = payload
+            self.headers = {"X-RateLimit-Limit": "60", "X-RateLimit-Remaining": "59", "X-RateLimit-Reset": "1893456000"}
+
+        def read(self):
+            return self._payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+    def fake_ok_open(req, timeout=15):
+        calls["count"] += 1
+        return FakeResp(json.dumps({"ok": True}).encode("utf-8"))
+
+    with patch("urllib.request.urlopen", side_effect=fake_ok_open):
+        first = gh.get_json("https://api.github.com/repos/a/b", ttl_seconds=600)
+        second = gh.get_json("https://api.github.com/repos/a/b", ttl_seconds=600)
+        assert first == {"ok": True}
+        assert second == {"ok": True}
+        assert calls["count"] == 1  # served from cache
+
+    # 403 with X-RateLimit-Remaining: 0 raises GitHubRateLimitError
+    hdrs = Message()
+    hdrs["X-RateLimit-Remaining"] = "0"
+    hdrs["X-RateLimit-Reset"] = "1893456000"
+
+    def fake_rate_limited(req, timeout=15):
+        raise urllib.error.HTTPError(req.full_url, 403, "rate limit exceeded", hdrs, None)
+
+    with patch("urllib.request.urlopen", side_effect=fake_rate_limited):
+        with pytest.raises(GitHubRateLimitError, match="Settings"):
+            gh.get_json("https://api.github.com/repos/c/d", ttl_seconds=600)
+
+    # Preview service falls back to raw.githubusercontent.com README when api.github.com is rate-limited
+    def fake_raw_fallback_bytes(url: str) -> bytes:
+        if "raw.githubusercontent.com/alice/FallbackAddon/HEAD/README.md" in url:
+            return b"![Screen](docs/ui.png)\nFallback README works!"
+        raise RuntimeError("not found")
+
+    preview_svc = AddonPreviewService(
+        http_get_bytes=fake_raw_fallback_bytes,
+        http_get_json=lambda u: (_ for _ in ()).throw(GitHubRateLimitError("rate limited")),
+    )
+    rep = preview_svc.get_preview("alice/FallbackAddon")
+    assert rep["rate_limited"] is True
+    assert rep["images"][0]["url"] == "https://raw.githubusercontent.com/alice/FallbackAddon/main/docs/ui.png"
+    assert "Fallback README works!" in rep["readme_excerpt"]
+
+    # Settings endpoints persist & clear token
+    with tempfile.TemporaryDirectory() as tmp_appdata:
+        monkeypatch.setenv("LOCALAPPDATA", tmp_appdata)
+        monkeypatch.setenv("APPDATA", tmp_appdata)
+        if "main" in sys.modules:
+            del sys.modules["main"]
+        import main  # noqa: E402
+
+        with patch.object(main.catalog_provider, "sync_from_csv_url", return_value=0):
+            with TestClient(main.app) as client:
+                with patch.object(main.github_client, "get_json", return_value={}):
+                    save_res = client.post("/api/settings", json={"github_token": "ghp_test123"})
+                    assert save_res.status_code == 200
+                    assert save_res.json()["rate_limit"]["has_token"] is True
+
+                get_res = client.get("/api/settings")
+                assert get_res.status_code == 200
+                assert get_res.json()["rate_limit"]["has_token"] is True
+
+                clr_res = client.post("/api/settings", json={"github_token": ""})
+                assert clr_res.status_code == 200
+                assert clr_res.json()["rate_limit"]["has_token"] is False
+
+                cache_res = client.post("/api/cache/clear")
+                assert cache_res.status_code == 200
+
 
 
 
