@@ -1,3 +1,4 @@
+import base64
 import concurrent.futures
 import csv
 import ctypes
@@ -31,6 +32,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
 from src.app_updater import AppSelfUpdater
+from src.preview import AddonPreviewService, normalize_repo_input
 from src.screener import AddonSecurityScreener, ScreeningReport, validate_repo_slug
 from src.version import APP_REPO, APP_VERSION
 
@@ -453,7 +455,7 @@ class GitHubAddonUpdater:
         return zips[0]
 
     def get_latest_release(self, repo: str, flavor: str = "retail") -> Dict:
-        repo = validate_repo_slug(repo)
+        repo = normalize_repo_input(repo)
         url = f"https://api.github.com/repos/{repo}/releases/latest"
         release = self._get_json(url)
         asset = self._select_asset(release.get("assets", []), flavor)
@@ -506,8 +508,131 @@ class GitHubAddonUpdater:
 
         return updates_available
 
+    def install_zip_bytes(
+        self,
+        zip_bytes: bytes,
+        addons_path: str,
+        screen_repo_id: str,
+        repo: Optional[str] = None,
+        version: str = "Manual",
+        force: bool = False,
+    ) -> Dict:
+        target_root = Path(addons_path)
+        if not target_root.is_dir():
+            raise FileNotFoundError(f"WoW AddOns directory does not exist: {addons_path}")
+
+        archive_report = self.screener.screen_zip_bytes(screen_repo_id, zip_bytes)
+        if archive_report.verdict == "BLOCKED":
+            raise SecurityScreeningError(archive_report)
+        if archive_report.requires_confirmation and not force:
+            raise ScreeningConfirmationRequired(archive_report)
+
+        resolved_root = target_root.resolve()
+        installed_folders: List[str] = []
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+                zf.extractall(tmp_path)
+
+            extracted_dirs = [
+                d for d in tmp_path.iterdir()
+                if d.is_dir() and not d.name.startswith("Blizzard_") and d.name != "__MACOSX"
+            ]
+            # Unwrap GitHub branch zip wrapper (e.g. MyAddon-main/MyAddon/MyAddon.toc) if wrapper has no .toc
+            if len(extracted_dirs) == 1:
+                only_dir = extracted_dirs[0]
+                has_root_toc = any(only_dir.glob("*.toc"))
+                sub_addon_dirs = [
+                    d for d in only_dir.iterdir()
+                    if d.is_dir() and not d.name.startswith("Blizzard_") and any(d.glob("*.toc"))
+                ]
+                if not has_root_toc and sub_addon_dirs:
+                    extracted_dirs = sub_addon_dirs
+
+            if not extracted_dirs:
+                raise ValueError("Zip archive contained no top-level add-on folders.")
+
+            for src_dir in extracted_dirs:
+                dest_dir = (target_root / src_dir.name).resolve()
+                if dest_dir.parent != resolved_root:
+                    raise ValueError(f"Unsafe extraction destination rejected: {src_dir.name}")
+                if dest_dir.exists():
+                    shutil.rmtree(dest_dir)
+                shutil.move(str(src_dir), str(dest_dir))
+                installed_folders.append(src_dir.name)
+
+        if repo:
+            with self.conn:
+                for folder in installed_folders:
+                    self.conn.execute(
+                        """
+                        INSERT INTO installed_registry (addons_path, folder_name, repo, installed_version)
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(addons_path, folder_name) DO UPDATE SET
+                            repo=excluded.repo,
+                            installed_version=excluded.installed_version
+                        """,
+                        (addons_path, folder, repo, version),
+                    )
+
+        return {
+            "repo": repo or screen_repo_id,
+            "version": version,
+            "installed_folders": installed_folders,
+            "screening": archive_report.to_dict(),
+        }
+
+    def link_installed_folder(
+        self,
+        folder_name: str,
+        addons_path: str,
+        repo: str,
+        flavor: str = "retail",
+    ) -> Dict:
+        if (
+            not folder_name
+            or folder_name in {".", ".."}
+            or "/" in folder_name
+            or "\\" in folder_name
+            or "\x00" in folder_name
+            or folder_name.startswith("Blizzard_")
+        ):
+            raise ValueError("Invalid add-on folder name.")
+
+        addons_root = Path(addons_path)
+        if not addons_root.is_dir():
+            raise FileNotFoundError("AddOns directory not found.")
+        target = (addons_root / folder_name).resolve()
+        if target.parent != addons_root.resolve() or not target.is_dir():
+            raise FileNotFoundError("Add-on folder not found.")
+
+        cleaned_repo = repo.strip()
+        if not cleaned_repo:
+            with self.conn:
+                self.conn.execute(
+                    "DELETE FROM installed_registry WHERE addons_path = ? AND folder_name = ?",
+                    (addons_path, folder_name),
+                )
+            return {"folder_name": folder_name, "repo": None, "installed_version": None}
+
+        normalized_repo = normalize_repo_input(cleaned_repo)
+        toc = resolve_toc_file(target, flavor=flavor)
+        version = parse_toc_file(toc).get("Version", "Unknown") if toc else "Unknown"
+        with self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO installed_registry (addons_path, folder_name, repo, installed_version)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(addons_path, folder_name) DO UPDATE SET
+                    repo=excluded.repo,
+                    installed_version=excluded.installed_version
+                """,
+                (addons_path, folder_name, normalized_repo, version),
+            )
+        return {"folder_name": folder_name, "repo": normalized_repo, "installed_version": version}
+
     def install_repo(self, repo: str, addons_path: str, flavor: str = "retail", force: bool = False) -> Dict:
-        repo = validate_repo_slug(repo)
+        repo = normalize_repo_input(repo)
         target_root = Path(addons_path)
         if not target_root.is_dir():
             raise FileNotFoundError(f"WoW AddOns directory does not exist: {addons_path}")
@@ -525,55 +650,14 @@ class GitHubAddonUpdater:
         with urllib.request.urlopen(req, timeout=30) as resp:
             zip_bytes = resp.read(100 * 1024 * 1024 + 1)
 
-        # Stage 2: Screen archive contents in memory BEFORE extracting to disk
-        archive_report = self.screener.screen_zip_bytes(repo, zip_bytes)
-        if archive_report.verdict == "BLOCKED":
-            raise SecurityScreeningError(archive_report)
-        if archive_report.requires_confirmation and not force:
-            raise ScreeningConfirmationRequired(archive_report)
-
-        resolved_root = target_root.resolve()
-        installed_folders: List[str] = []
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            tmp_path = Path(tmp_dir)
-            with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
-                zf.extractall(tmp_path)
-
-            extracted_dirs = [
-                d for d in tmp_path.iterdir()
-                if d.is_dir() and not d.name.startswith("Blizzard_") and d.name != "__MACOSX"
-            ]
-            if not extracted_dirs:
-                raise ValueError("Zip archive contained no top-level add-on folders.")
-
-            for src_dir in extracted_dirs:
-                dest_dir = (target_root / src_dir.name).resolve()
-                if dest_dir.parent != resolved_root:
-                    raise ValueError(f"Unsafe extraction destination rejected: {src_dir.name}")
-                if dest_dir.exists():
-                    shutil.rmtree(dest_dir)
-                shutil.move(str(src_dir), str(dest_dir))
-                installed_folders.append(src_dir.name)
-
-        with self.conn:
-            for folder in installed_folders:
-                self.conn.execute(
-                    """
-                    INSERT INTO installed_registry (addons_path, folder_name, repo, installed_version)
-                    VALUES (?, ?, ?, ?)
-                    ON CONFLICT(addons_path, folder_name) DO UPDATE SET
-                        repo=excluded.repo,
-                        installed_version=excluded.installed_version
-                    """,
-                    (addons_path, folder, repo, release["version"]),
-                )
-
-        return {
-            "repo": repo,
-            "version": release["version"],
-            "installed_folders": installed_folders,
-            "screening": archive_report.to_dict(),
-        }
+        return self.install_zip_bytes(
+            zip_bytes=zip_bytes,
+            addons_path=addons_path,
+            screen_repo_id=repo,
+            repo=repo,
+            version=release["version"],
+            force=force,
+        )
 
 
 db_conn = sqlite3.connect(DB_PATH, check_same_thread=False)
@@ -601,6 +685,7 @@ directory_engine = AddonDirectoryEngine()
 directory_engine.register_provider(catalog_provider)
 directory_engine.register_provider(GitHubSearchProvider(token=GITHUB_TOKEN))
 updater_service = GitHubAddonUpdater(db_conn, token=GITHUB_TOKEN)
+preview_service = AddonPreviewService(headers=updater_service.headers)
 app_updater = AppSelfUpdater(repo=APP_REPO, current_version=APP_VERSION, token=GITHUB_TOKEN)
 DETECTED_PATHS = detect_wow_installations()
 
@@ -632,6 +717,22 @@ class InstallRequest(BaseModel):
 
 class BatchUpdateRequest(BaseModel):
     addons_path: str
+    flavor: str = "retail"
+
+
+class LocalZipInstallRequest(BaseModel):
+    filename: str
+    content_base64: str
+    addons_path: str
+    flavor: str = "retail"
+    repo: str = ""
+    force: bool = False
+
+
+class LinkRepoRequest(BaseModel):
+    folder_name: str
+    addons_path: str
+    repo: str = ""
     flavor: str = "retail"
 
 
@@ -723,6 +824,16 @@ def search_addons(
     return {"query": q, "flavor": flavor, "strict": strict, "results": [asdict(item) for item in listings]}
 
 
+@app.get("/api/preview")
+def preview_addon(repo: str = Query(...)):
+    try:
+        return preview_service.get_preview(repo)
+    except urllib.error.HTTPError as err:
+        raise HTTPException(status_code=err.code, detail=f"GitHub API error: {err.reason}")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
 @app.post("/api/screen")
 def screen_addon(payload: ScreenRequest):
     try:
@@ -756,6 +867,66 @@ def install_addon(payload: InstallRequest):
         )
     except urllib.error.HTTPError as err:
         raise HTTPException(status_code=err.code, detail=f"GitHub API error: {err.reason}")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/install-zip")
+def install_local_zip(payload: LocalZipInstallRequest):
+    try:
+        zip_bytes = base64.b64decode(payload.content_base64, validate=True)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid base64 zip payload.")
+
+    if len(zip_bytes) > 100 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="Zip file exceeds 100 MB safety limit.")
+
+    linked_repo: Optional[str] = None
+    if payload.repo.strip():
+        try:
+            linked_repo = normalize_repo_input(payload.repo)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    safe_label = re.sub(r"[^A-Za-z0-9_.-]+", "_", Path(payload.filename).stem or "addon")
+    screen_id = linked_repo or f"local/{safe_label}"
+
+    try:
+        result = updater_service.install_zip_bytes(
+            zip_bytes=zip_bytes,
+            addons_path=payload.addons_path,
+            screen_repo_id=screen_id,
+            repo=linked_repo,
+            version="Local Zip",
+            force=payload.force,
+        )
+        return {"status": "installed", **result}
+    except SecurityScreeningError as err:
+        return JSONResponse(
+            status_code=403,
+            content={"detail": err.report.summary, "report": err.report.to_dict()},
+        )
+    except ScreeningConfirmationRequired as err:
+        return JSONResponse(
+            status_code=409,
+            content={"detail": err.report.summary, "report": err.report.to_dict()},
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/link-repo")
+def link_addon_repo(payload: LinkRepoRequest):
+    try:
+        res = updater_service.link_installed_folder(
+            folder_name=payload.folder_name,
+            addons_path=payload.addons_path,
+            repo=payload.repo,
+            flavor=payload.flavor,
+        )
+        return {"status": "updated", **res}
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -863,13 +1034,22 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     #status { margin-bottom: 12px; color: #38bdf8; font-size: 13px; min-height: 18px; }
     .modal-backdrop { position: fixed; inset: 0; background: rgba(2, 6, 23, 0.78); display: none; align-items: center; justify-content: center; padding: 20px; z-index: 50; }
     .modal-backdrop.open { display: flex; }
-    .modal { background: #1e293b; border: 1px solid #334155; border-radius: 10px; max-width: 620px; width: 100%; padding: 20px; box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5); }
+    .modal { background: #1e293b; border: 1px solid #334155; border-radius: 10px; max-width: 740px; width: 100%; padding: 20px; box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5); }
     .modal h2 { margin: 0 0 8px 0; font-size: 18px; color: #f8fafc; display: flex; align-items: center; gap: 8px; }
-    .modal-body { font-size: 13px; color: #cbd5e1; max-height: 55vh; overflow-y: auto; user-select: text; }
+    .modal-body { font-size: 13px; color: #cbd5e1; max-height: 65vh; overflow-y: auto; user-select: text; }
     .finding { background: #0f172a; border-left: 3px solid #64748b; padding: 8px 10px; border-radius: 4px; margin: 6px 0; }
     .finding.critical { border-left-color: #dc2626; }
     .finding.warning { border-left-color: #d97706; }
     .modal-footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+    .gallery-stage { background: #020617; border: 1px solid #334155; border-radius: 8px; padding: 10px; text-align: center; margin: 10px 0; }
+    .gallery-stage img { max-width: 100%; max-height: 320px; object-fit: contain; border-radius: 4px; display: block; margin: 0 auto; }
+    .gallery-nav { display: flex; justify-content: space-between; align-items: center; margin-top: 8px; font-size: 12px; color: #94a3b8; }
+    .gallery-thumbs { display: flex; gap: 6px; overflow-x: auto; padding: 6px 0; }
+    .gallery-thumbs img { width: 64px; height: 42px; object-fit: cover; border-radius: 4px; border: 2px solid transparent; cursor: pointer; opacity: 0.7; }
+    .gallery-thumbs img.active { border-color: #38bdf8; opacity: 1; }
+    .section-box { background: #0f172a; border: 1px solid #334155; border-radius: 8px; padding: 12px; margin-bottom: 12px; }
+    .section-box h3 { margin: 0 0 8px 0; font-size: 14px; color: #38bdf8; }
+    .pre-text { white-space: pre-wrap; background: #0f172a; border: 1px solid #334155; border-radius: 6px; padding: 10px; font-size: 12px; color: #cbd5e1; max-height: 160px; overflow-y: auto; }
   </style>
 </head>
 <body>
@@ -883,6 +1063,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="actions">
         <button id="appUpdateBtn" class="warning" style="display:none;" onclick="promptAppUpdate()"></button>
         <button onclick="loadInstalled()">My Add-ons</button>
+        <button class="secondary" onclick="openManualModal()">Manual Add-on</button>
         <button class="secondary" onclick="checkAllUpdates()">Check Updates</button>
         <button id="updateAllBtn" class="success" style="display:none;" onclick="updateAll()">Update All</button>
       </div>
@@ -1075,6 +1256,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             </div>
             <div class="actions">
               ${upd ? `<button class="success" onclick="screenAndInstall(${escapeHtml(JSON.stringify(a.github_repo))})">Update</button>` : ''}
+              <button class="secondary" onclick="promptLinkRepo(${escapeHtml(JSON.stringify(a.folder_name))}, ${escapeHtml(JSON.stringify(a.github_repo || ''))})">${a.github_repo ? 'Edit Repo' : 'Link Repo'}</button>
               <button class="danger" onclick="promptRemoveAddon(${escapeHtml(JSON.stringify(a.folder_name))}, ${Number(a.repo_folder_count || 0)}, ${escapeHtml(JSON.stringify(a.github_repo || ''))})">Remove</button>
             </div>
           </div>
@@ -1147,12 +1329,273 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <div class="meta">${escapeHtml(item.install_target)} — ${escapeHtml(item.summary)}</div>
           </div>
           <div class="actions">
+            <button class="secondary" onclick="previewRepo(${escapeHtml(JSON.stringify(item.install_target))})">Preview</button>
             <button class="secondary" onclick="screenRepoOnly(${escapeHtml(JSON.stringify(item.install_target))})">Screen</button>
             <button onclick="screenAndInstall(${escapeHtml(JSON.stringify(item.install_target))})">Install</button>
           </div>
         </div>
       `;
       }).join('') || `<p>No matching add-ons found for ${escapeHtml(flavorLabel)}.${strict ? ' Uncheck "Strict flavor filter" to search other WoW versions.' : ''}</p>`;
+    }
+
+    let previewGalleryState = { images: [], index: 0 };
+
+    function renderGalleryImage(idx) {
+      const imgs = previewGalleryState.images || [];
+      if (!imgs.length) return;
+      previewGalleryState.index = (idx + imgs.length) % imgs.length;
+      const cur = imgs[previewGalleryState.index];
+      const imgEl = document.getElementById('galleryMainImg');
+      const capEl = document.getElementById('galleryCaption');
+      const cntEl = document.getElementById('galleryCounter');
+      if (imgEl) {
+        imgEl.src = cur.url;
+        imgEl.alt = cur.alt || 'Preview';
+      }
+      if (capEl) capEl.textContent = cur.alt || '';
+      if (cntEl) cntEl.textContent = `${previewGalleryState.index + 1} / ${imgs.length}`;
+      document.querySelectorAll('.gallery-thumbs img').forEach((el, i) => {
+        el.classList.toggle('active', i === previewGalleryState.index);
+      });
+    }
+
+    async function previewRepo(repo) {
+      statusEl.textContent = `Loading preview gallery for ${repo}...`;
+      const res = await fetch(`/api/preview?repo=${encodeURIComponent(repo)}`);
+      const data = await res.json();
+      if (!res.ok) {
+        statusEl.textContent = `Preview error: ${data.detail}`;
+        return;
+      }
+      statusEl.textContent = `Previewing ${data.repo}`;
+      previewGalleryState = { images: data.images || [], index: 0 };
+
+      modalTitle.innerHTML = `${escapeHtml(data.name)} <span class="badge">${escapeHtml(data.latest_version || 'Source')}</span>`;
+
+      const metaLine = [
+        `Repo: ${data.repo}`,
+        `Author: ${data.author}`,
+        `Stars: ${data.stars}`,
+        data.license ? `License: ${data.license}` : null,
+        data.has_zip_release ? 'Release .zip available' : 'No release .zip found',
+      ].filter(Boolean).join(' | ');
+
+      let galleryHtml = '';
+      if (previewGalleryState.images.length) {
+        const thumbs = previewGalleryState.images.map((im, i) => `
+          <img src="${escapeHtml(im.url)}" alt="${escapeHtml(im.alt)}" class="${i === 0 ? 'active' : ''}" onclick="renderGalleryImage(${i})" onerror="this.style.display='none'" />
+        `).join('');
+        galleryHtml = `
+          <div class="gallery-stage">
+            <img id="galleryMainImg" src="${escapeHtml(previewGalleryState.images[0].url)}" alt="${escapeHtml(previewGalleryState.images[0].alt)}" />
+            <div class="gallery-nav">
+              <button class="secondary" onclick="renderGalleryImage(previewGalleryState.index - 1)">&#8592; Prev</button>
+              <span id="galleryCaption">${escapeHtml(previewGalleryState.images[0].alt)}</span>
+              <span id="galleryCounter">1 / ${previewGalleryState.images.length}</span>
+              <button class="secondary" onclick="renderGalleryImage(previewGalleryState.index + 1)">Next &#8594;</button>
+            </div>
+          </div>
+          <div class="gallery-thumbs">${thumbs}</div>
+        `;
+      } else {
+        galleryHtml = `<div class="finding">No preview screenshots were published in this repository's README or release notes.</div>`;
+      }
+
+      const tocHtml = (data.toc_manifests && data.toc_manifests.length)
+        ? `<div style="margin:8px 0;"><strong>Included .toc manifests:</strong> ${data.toc_manifests.map(t => `<span class="badge">${escapeHtml(t)}</span>`).join('')}</div>`
+        : '';
+
+      const notesText = data.release_notes || data.readme_excerpt || '';
+      const notesHtml = notesText
+        ? `<div style="margin-top:10px;"><strong>Overview & Release Notes:</strong><div class="pre-text">${escapeHtml(notesText)}</div></div>`
+        : '';
+
+      modalBody.innerHTML = `
+        <p>${escapeHtml(data.description)}</p>
+        <div class="meta">${escapeHtml(metaLine)}</div>
+        ${galleryHtml}
+        ${tocHtml}
+        ${notesHtml}
+      `;
+
+      modalFooter.innerHTML = '';
+      const closeBtn = document.createElement('button');
+      closeBtn.className = 'secondary';
+      closeBtn.textContent = 'Close';
+      closeBtn.onclick = closeModal;
+      modalFooter.appendChild(closeBtn);
+
+      const screenBtn = document.createElement('button');
+      screenBtn.className = 'secondary';
+      screenBtn.textContent = 'Screen';
+      screenBtn.onclick = () => {
+        closeModal();
+        screenRepoOnly(data.repo);
+      };
+      modalFooter.appendChild(screenBtn);
+
+      if (data.has_zip_release) {
+        const installBtn = document.createElement('button');
+        installBtn.className = 'success';
+        installBtn.textContent = 'Install';
+        installBtn.onclick = () => {
+          closeModal();
+          screenAndInstall(data.repo);
+        };
+        modalFooter.appendChild(installBtn);
+      }
+
+      modalBackdrop.classList.add('open');
+    }
+
+    function openManualModal() {
+      modalTitle.innerHTML = 'Manual Add-on Install &amp; Import';
+      modalBody.innerHTML = `
+        <div class="section-box">
+          <h3>Option 1: Install from GitHub URL or owner/repo</h3>
+          <div class="meta" style="margin-bottom:8px;">For add-ons not listed in the directory search (tracks future updates automatically).</div>
+          <div class="bar" style="margin-bottom:0;">
+            <input id="manualRepoInput" class="path" placeholder="https://github.com/owner/repo or owner/repo" />
+            <button class="secondary" onclick="manualPreview()">Preview</button>
+            <button class="secondary" onclick="manualScreen()">Screen</button>
+            <button onclick="manualInstallRepo()">Install</button>
+          </div>
+        </div>
+        <div class="section-box">
+          <h3>Option 2: Install from Local .zip File</h3>
+          <div class="meta" style="margin-bottom:8px;">Screens the archive in memory before extracting to your AddOns folder.</div>
+          <input type="file" id="manualZipFile" accept=".zip" style="width:100%; margin-bottom:8px;" />
+          <input id="manualZipRepo" class="path" style="width:100%; margin-bottom:8px;" placeholder="Optional GitHub repo (owner/repo) for future update tracking" />
+          <button class="success" onclick="installLocalZip(false)">Screen &amp; Install Zip</button>
+        </div>
+      `;
+      modalFooter.innerHTML = '';
+      const closeBtn = document.createElement('button');
+      closeBtn.className = 'secondary';
+      closeBtn.textContent = 'Close';
+      closeBtn.onclick = closeModal;
+      modalFooter.appendChild(closeBtn);
+      modalBackdrop.classList.add('open');
+    }
+
+    function manualPreview() {
+      const val = document.getElementById('manualRepoInput').value.trim();
+      if (!val) return;
+      closeModal();
+      previewRepo(val);
+    }
+
+    function manualScreen() {
+      const val = document.getElementById('manualRepoInput').value.trim();
+      if (!val) return;
+      closeModal();
+      screenRepoOnly(val);
+    }
+
+    function manualInstallRepo() {
+      const val = document.getElementById('manualRepoInput').value.trim();
+      if (!val) return;
+      closeModal();
+      screenAndInstall(val);
+    }
+
+    let pendingZipPayload = null;
+
+    async function installLocalZip(force = false) {
+      let payload = pendingZipPayload;
+      if (!force) {
+        const fileInput = document.getElementById('manualZipFile');
+        const file = fileInput && fileInput.files ? fileInput.files[0] : null;
+        if (!file) {
+          statusEl.textContent = 'Select a .zip file to install.';
+          return;
+        }
+        const repoVal = document.getElementById('manualZipRepo').value.trim();
+        const arrayBuf = await file.arrayBuffer();
+        const bytes = new Uint8Array(arrayBuf);
+        let binary = '';
+        const chunkSize = 0x8000;
+        for (let i = 0; i < bytes.length; i += chunkSize) {
+          binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+        }
+        payload = {
+          filename: file.name,
+          content_base64: btoa(binary),
+          addons_path: document.getElementById('wowPath').value,
+          flavor: document.getElementById('flavor').value,
+          repo: repoVal,
+          force: false,
+        };
+        pendingZipPayload = payload;
+        closeModal();
+      } else if (payload) {
+        payload = { ...payload, force: true };
+      }
+
+      if (!payload) return;
+      statusEl.textContent = `Screening and installing ${payload.filename}...`;
+      const res = await fetch('/api/install-zip', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if ((res.status === 403 || res.status === 409) && data.report) {
+        statusEl.textContent = data.detail;
+        showScreeningModal(data.report, (confirmedForce) => {
+          if (confirmedForce) installLocalZip(true);
+        });
+        return;
+      }
+      pendingZipPayload = null;
+      if (!res.ok) {
+        statusEl.textContent = `Error: ${data.detail}`;
+        return;
+      }
+      statusEl.textContent = `Installed from zip: ${(data.installed_folders || []).join(', ')}`;
+      loadInstalled();
+    }
+
+    function promptLinkRepo(folder, currentRepo) {
+      modalTitle.innerHTML = 'Link Add-on to GitHub Repository';
+      modalBody.innerHTML = `
+        <p>Manage updates for <strong>${escapeHtml(folder)}</strong> by linking it to a GitHub repository (leave blank to unlink).</p>
+        <input id="linkRepoInput" class="path" style="width:100%;" value="${escapeHtml(currentRepo || '')}" placeholder="https://github.com/owner/repo or owner/repo" />
+      `;
+      modalFooter.innerHTML = '';
+
+      const cancelBtn = document.createElement('button');
+      cancelBtn.className = 'secondary';
+      cancelBtn.textContent = 'Cancel';
+      cancelBtn.onclick = closeModal;
+      modalFooter.appendChild(cancelBtn);
+
+      const saveBtn = document.createElement('button');
+      saveBtn.className = 'success';
+      saveBtn.textContent = 'Save Link';
+      saveBtn.onclick = async () => {
+        const repoVal = document.getElementById('linkRepoInput').value.trim();
+        closeModal();
+        const res = await fetch('/api/link-repo', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            folder_name: folder,
+            addons_path: document.getElementById('wowPath').value,
+            repo: repoVal,
+            flavor: document.getElementById('flavor').value,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          statusEl.textContent = `Link error: ${data.detail}`;
+          return;
+        }
+        statusEl.textContent = data.repo ? `Linked ${folder} to ${data.repo}` : `Unlinked ${folder}`;
+        loadInstalled();
+      };
+      modalFooter.appendChild(saveBtn);
+      modalBackdrop.classList.add('open');
     }
 
     function showScreeningModal(report, onConfirmInstall) {

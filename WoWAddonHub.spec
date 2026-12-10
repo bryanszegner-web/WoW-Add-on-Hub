@@ -15,6 +15,7 @@ a = Analysis(
     ],
     hiddenimports=[
         "src.app_updater",
+        "src.preview",
         "src.screener",
         "src.version",
         "uvicorn.logging",

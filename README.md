@@ -20,6 +20,8 @@ Get-FileHash .\WoWAddonHub-Setup-1.2.0.exe -Algorithm SHA256
 - **Pre-Download & Archive Security/Privacy Screening:**
   - Inspects GitHub repository metadata, trust signals, release download URLs, asset sizes, and repository file trees **before** downloading any `.zip` archive.
   - Inspects downloaded `.zip` archives in memory **before** extracting to `Interface/AddOns` (blocking zip-slip path traversal, zip bombs, executables/OS scripts, credential files, Discord webhook / raw IP URLs, obfuscated Lua payloads, and missing `.toc` manifests, while flagging privacy-sensitive APIs for review).
+- **Pre-Install Preview Gallery:** View repository screenshots/GIFs, release notes, `.toc` manifests, and metadata in a gallery modal before installing.
+- **Manual Add-on Management:** Install directly from any GitHub URL/`owner/repo`, import and screen local `.zip` archives before extraction, or link existing local add-on folders to a GitHub repository for update tracking.
 - **Safe Add-on Removal:** Remove individual add-on folders or all sibling folders belonging to the same repository, with confirmation prompts and `Blizzard_*` / path-traversal protection.
 - **Built-in App Self-Updater:** Checks GitHub Releases on launch (`GET /api/app-update`), verifies downloaded updates against `SHA256SUMS.txt`, and updates installed or portable builds cleanly.
 - **Standalone Windows Executable & Installer:** Packaged with a custom blue Warcraft-style "W" emblem icon (`assets/icon.ico` / `assets/icon.png`).

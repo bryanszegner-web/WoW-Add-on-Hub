@@ -518,3 +518,130 @@ def test_app_self_updater_and_endpoints(monkeypatch):
                     mock_timer.assert_called_once()
 
 
+def test_preview_gallery_and_manual_install_and_linking(monkeypatch):
+    import base64
+    from src.preview import AddonPreviewService, normalize_repo_input
+
+    assert normalize_repo_input("https://github.com/Questie/Questie.git") == "Questie/Questie"
+    assert normalize_repo_input("https://github.com/owner/my-addon/releases/tag/v1.0") == "owner/my-addon"
+    with pytest.raises(ValueError):
+        normalize_repo_input("https://gitlab.com/owner/repo")
+
+    readme_md = (
+        "![Build](https://img.shields.io/badge/build-passing-green)\n"
+        "![Main UI](docs/preview1.png)\n"
+        '<img src="https://github.com/alice/MyHud/blob/main/media/hud.jpg" alt="HUD View" />\n'
+        "# MyHud\nClean unit frames for WoW.\n"
+    )
+    import base64 as _b64
+
+    def fake_preview_fetch(url: str) -> bytes:
+        if url.endswith("/repos/alice/MyHud"):
+            return json.dumps({
+                "name": "MyHud",
+                "owner": {"login": "alice"},
+                "description": "Minimal HUD",
+                "default_branch": "main",
+                "stargazers_count": 120,
+                "forks_count": 8,
+                "license": {"spdx_id": "MIT"},
+            }).encode("utf-8")
+        if url.endswith("/releases/latest"):
+            return json.dumps({
+                "tag_name": "v2.1.0",
+                "body": "![Release Shot](https://user-images.githubusercontent.com/1/shot.png)\nAdded combat timer.",
+                "assets": [{"name": "MyHud-2.1.0.zip"}],
+            }).encode("utf-8")
+        if url.endswith("/readme"):
+            return json.dumps({
+                "encoding": "base64",
+                "content": _b64.b64encode(readme_md.encode("utf-8")).decode("ascii"),
+            }).encode("utf-8")
+        if "/git/trees/" in url:
+            return json.dumps({
+                "tree": [{"type": "blob", "path": "MyHud/MyHud.toc"}]
+            }).encode("utf-8")
+        raise RuntimeError(f"Unexpected URL: {url}")
+
+    preview_svc = AddonPreviewService(http_get_bytes=fake_preview_fetch)
+    prev = preview_svc.get_preview("https://github.com/alice/MyHud")
+    assert prev["repo"] == "alice/MyHud"
+    assert prev["latest_version"] == "v2.1.0"
+    assert prev["toc_manifests"] == ["MyHud/MyHud.toc"]
+    urls = [im["url"] for im in prev["images"]]
+    assert "https://img.shields.io/badge/build-passing-green" not in urls
+    assert "https://user-images.githubusercontent.com/1/shot.png" in urls
+    assert "https://raw.githubusercontent.com/alice/MyHud/main/docs/preview1.png" in urls
+    assert "https://raw.githubusercontent.com/alice/MyHud/main/media/hud.jpg" in urls
+
+    with tempfile.TemporaryDirectory() as tmp_appdata, tempfile.TemporaryDirectory() as wow_tmp:
+        monkeypatch.setenv("LOCALAPPDATA", tmp_appdata)
+        monkeypatch.setenv("APPDATA", tmp_appdata)
+        if "main" in sys.modules:
+            del sys.modules["main"]
+        import main  # noqa: E402
+
+        addons_dir = Path(wow_tmp) / "_forever_" / "Interface" / "AddOns"
+        addons_dir.mkdir(parents=True)
+
+        # Manual zip install with GitHub branch wrapper MyHud-main/MyHud/MyHud.toc
+        wrapped_zip = _make_zip({
+            "MyHud-main/MyHud/MyHud.toc": "## Title: My Hud\n## Version: 2.1.0\n## Author: Alice\n",
+            "MyHud-main/MyHud/Core.lua": "print('hud')\n",
+        })
+        bad_local_zip = _make_zip({
+            "BadLocal/BadLocal.toc": "## Title: Bad\n",
+            "BadLocal/dropper.bat": "@echo off\n",
+        })
+
+        with patch.object(main.catalog_provider, "sync_from_csv_url", return_value=0):
+            with TestClient(main.app) as client:
+                with patch.object(main.preview_service, "get_preview", return_value=prev):
+                    p_res = client.get("/api/preview", params={"repo": "https://github.com/alice/MyHud"})
+                    assert p_res.status_code == 200
+                    assert len(p_res.json()["images"]) == 3
+
+                # Blocked local zip never extracts
+                blk_res = client.post("/api/install-zip", json={
+                    "filename": "bad.zip",
+                    "content_base64": base64.b64encode(bad_local_zip).decode("ascii"),
+                    "addons_path": str(addons_dir),
+                    "flavor": "forever",
+                })
+                assert blk_res.status_code == 403
+                assert not (addons_dir / "BadLocal").exists()
+
+                # Valid local zip unwraps -main wrapper and links repo
+                ok_res = client.post("/api/install-zip", json={
+                    "filename": "MyHud-main.zip",
+                    "content_base64": base64.b64encode(wrapped_zip).decode("ascii"),
+                    "addons_path": str(addons_dir),
+                    "flavor": "forever",
+                    "repo": "https://github.com/alice/MyHud",
+                })
+                assert ok_res.status_code == 200
+                assert ok_res.json()["installed_folders"] == ["MyHud"]
+                assert (addons_dir / "MyHud" / "MyHud.toc").is_file()
+
+                # Unlink then re-link existing folder
+                unlink_res = client.post("/api/link-repo", json={
+                    "folder_name": "MyHud",
+                    "addons_path": str(addons_dir),
+                    "repo": "",
+                    "flavor": "forever",
+                })
+                assert unlink_res.status_code == 200
+                assert unlink_res.json()["repo"] is None
+
+                relink_res = client.post("/api/link-repo", json={
+                    "folder_name": "MyHud",
+                    "addons_path": str(addons_dir),
+                    "repo": "https://github.com/alice/MyHud.git",
+                    "flavor": "forever",
+                })
+                assert relink_res.status_code == 200
+                assert relink_res.json()["repo"] == "alice/MyHud"
+                assert relink_res.json()["installed_version"] == "2.1.0"
+
+
+
