@@ -2,23 +2,45 @@
 
 Native desktop World of Warcraft add-on manager built with FastAPI and pywebview.
 
+## Download & Install (Windows)
+
+From the [GitHub Releases](../../releases) page, download either:
+- **`WoWAddonHub-Setup-1.2.0.exe`** *(Recommended)* — Windows Setup Wizard that installs to `%LOCALAPPDATA%\Programs\WoW Add-on Hub`, creates Start Menu & Desktop shortcuts, and registers a standard Windows uninstaller.
+- **`WoWAddonHub.exe`** — Standalone portable executable with no installation required.
+
+Verify your download against `SHA256SUMS.txt` in PowerShell:
+
+```powershell
+Get-FileHash .\WoWAddonHub-Setup-1.2.0.exe -Algorithm SHA256
+```
+
 ## Features
 
 - **Auto-Detection & Multi-Flavor Support:** Detects Retail (`_retail_`), Classic (`_classic_`), and WoW Forever (`_forever_`) `Interface/AddOns` folders.
 - **Pre-Download & Archive Security/Privacy Screening:**
   - Inspects GitHub repository metadata, trust signals, release download URLs, asset sizes, and repository file trees **before** downloading any `.zip` archive.
-  - Inspects downloaded `.zip` archives in memory **before** extracting to `Interface/AddOns` (blocking zip-slip path traversal, zip bombs, executables/OS scripts, credential files, un-sandboxed OS calls, raw IP/webhook exfiltration URLs, and obfuscated Lua payloads, while flagging privacy-sensitive APIs for review).
+  - Inspects downloaded `.zip` archives in memory **before** extracting to `Interface/AddOns` (blocking zip-slip path traversal, zip bombs, executables/OS scripts, credential files, Discord webhook / raw IP URLs, obfuscated Lua payloads, and missing `.toc` manifests, while flagging privacy-sensitive APIs for review).
 - **Safe Add-on Removal:** Remove individual add-on folders or all sibling folders belonging to the same repository, with confirmation prompts and `Blizzard_*` / path-traversal protection.
-- **Standalone Windows Executable:** Packageable into a single-file Windows app (`WoWAddonHub.exe`) with a custom blue Warcraft-style "W" emblem icon (`assets/icon.ico` / `assets/icon.png`).
+- **Standalone Windows Executable & Installer:** Packaged with a custom blue Warcraft-style "W" emblem icon (`assets/icon.ico` / `assets/icon.png`).
 
-## Building the Windows Executable
+## Building Locally
 
 ```powershell
 pip install -r requirements.txt
 python build_exe.py
 ```
 
-The standalone executable is output to `dist/WoWAddonHub.exe`. Pushing a `v*` tag (or running the **Build Windows Executable** workflow manually) also builds `WoWAddonHub.exe` via GitHub Actions.
+This outputs:
+- `dist/WoWAddonHub.exe` (portable binary)
+- `dist/WoWAddonHub-Setup-1.2.0.exe` (Windows installer — uses Inno Setup 6 if installed, otherwise builds the native Setup Wizard)
+- `dist/SHA256SUMS.txt`
+
+To publish a public GitHub Release automatically:
+
+```powershell
+git tag v1.2.0
+git push origin v1.2.0
+```
 
 ## Running Tests
 

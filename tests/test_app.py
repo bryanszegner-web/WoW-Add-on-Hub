@@ -347,3 +347,50 @@ def test_fastapi_screening_install_and_uninstall(monkeypatch):
                 assert set(rm.json()["removed_folders"]) == {"MultiCore", "MultiOptions"}
                 assert not (addons_dir / "MultiCore").exists()
                 assert not (addons_dir / "MultiOptions").exists()
+
+
+def test_installer_install_and_uninstall(monkeypatch):
+    from installer import setup_gui
+
+    with tempfile.TemporaryDirectory() as tmp_root:
+        root_dir = Path(tmp_root)
+        fake_bundle = root_dir / "bundle"
+        (fake_bundle / "payload").mkdir(parents=True)
+        (fake_bundle / "assets").mkdir(parents=True)
+        (fake_bundle / "payload" / "WoWAddonHub.exe").write_bytes(b"MZ-DUMMY-EXE")
+        (fake_bundle / "assets" / "icon.ico").write_bytes(b"ICO")
+        (fake_bundle / "LICENSE").write_text("MIT", encoding="utf-8")
+
+        fake_home = root_dir / "home"
+        (fake_home / "Desktop").mkdir(parents=True)
+        (fake_home / "AppData" / "Roaming").mkdir(parents=True)
+        monkeypatch.setenv("USERPROFILE", str(fake_home))
+        monkeypatch.setenv("APPDATA", str(fake_home / "AppData" / "Roaming"))
+
+        install_dir = root_dir / "install_target"
+        dest = setup_gui.perform_install(
+            install_dir,
+            create_desktop_shortcut=True,
+            create_start_menu_shortcut=True,
+            bundle_root=fake_bundle,
+            register_registry=False,
+            stop_running=False,
+        )
+        assert dest.is_file()
+        assert (install_dir / "icon.ico").is_file()
+        assert (install_dir / "LICENSE").is_file()
+        assert (install_dir / "Uninstall.exe").is_file()
+        assert (fake_home / "Desktop" / f"{setup_gui.APP_NAME}.lnk").is_file()
+        sm_dir = fake_home / "AppData" / "Roaming" / "Microsoft" / "Windows" / "Start Menu" / "Programs" / setup_gui.APP_NAME
+        assert (sm_dir / f"{setup_gui.APP_NAME}.lnk").is_file()
+        assert (sm_dir / f"Uninstall {setup_gui.APP_NAME}.lnk").is_file()
+
+        setup_gui.perform_uninstall(
+            install_dir,
+            remove_registry=False,
+            stop_running=False,
+        )
+        assert not dest.exists()
+        assert not (fake_home / "Desktop" / f"{setup_gui.APP_NAME}.lnk").exists()
+        assert not sm_dir.exists()
+
