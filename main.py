@@ -1144,12 +1144,13 @@ def serve_dashboard():
 
 class NativeDesktopBridge:
     def __init__(self):
-        self.window: Optional[webview.Window] = None
+        self._window: Optional[webview.Window] = None
 
     def browse_folder(self) -> Optional[str]:
-        if not self.window:
+        if not self._window:
             return None
-        selection = self.window.create_file_dialog(webview.FOLDER_DIALOG)
+        folder_dialog = webview.FileDialog.FOLDER if hasattr(webview, "FileDialog") else webview.FOLDER_DIALOG
+        selection = self._window.create_file_dialog(folder_dialog)
         if selection and len(selection) > 0:
             return selection[0]
         return None
@@ -1244,11 +1245,14 @@ if __name__ == "__main__":
         min_size=(820, 560),
         background_color="#0f172a",
     )
-    bridge.window = window
+    bridge._window = window
     window.events.shown += lambda: apply_windows_app_icon("WoW Add-on Hub")
     window.events.closed += lambda: os._exit(0)
 
     start_kwargs = {}
-    if ICON_PNG_PATH.is_file() and "icon" in inspect.signature(webview.start).parameters:
-        start_kwargs["icon"] = str(ICON_PNG_PATH)
+    if "icon" in inspect.signature(webview.start).parameters:
+        if platform.system() == "Windows" and ICON_ICO_PATH.is_file():
+            start_kwargs["icon"] = str(ICON_ICO_PATH)
+        elif platform.system() != "Windows" and ICON_PNG_PATH.is_file():
+            start_kwargs["icon"] = str(ICON_PNG_PATH)
     webview.start(**start_kwargs)
