@@ -17,6 +17,7 @@ a = Analysis(
         "src.app_updater",
         "src.github_client",
         "src.preview",
+        "src.providers",
         "src.screener",
         "src.version",
         "uvicorn.logging",

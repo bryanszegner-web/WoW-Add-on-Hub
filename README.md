@@ -17,6 +17,7 @@ Get-FileHash .\WoWAddonHub-Setup-1.2.0.exe -Algorithm SHA256
 ## Features
 
 - **Auto-Detection & Multi-Flavor Support:** Detects Retail (`_retail_`), Classic (`_classic_`), and WoW Forever (`_forever_`) `Interface/AddOns` folders.
+- **Multi-Source Open Add-on Directory:** Searches the community GitHub catalog (`addons.csv`), **WoWInterface** (7,400+ add-ons via `api.mmoui.com`), **Tukui / ElvUI** (`api.tukui.org`), and GitHub topics (`world-of-warcraft-addon`, `wow-addon`, `world-of-warcraft`) with local SQLite FTS5 indexing and TTL caching.
 - **Pre-Download & Archive Security/Privacy Screening:**
   - Inspects GitHub repository metadata, trust signals, release download URLs, asset sizes, and repository file trees **before** downloading any `.zip` archive.
   - Inspects downloaded `.zip` archives in memory **before** extracting to `Interface/AddOns` (blocking zip-slip path traversal, zip bombs, executables/OS scripts, credential files, Discord webhook / raw IP URLs, obfuscated Lua payloads, and missing `.toc` manifests, while flagging privacy-sensitive APIs for review).

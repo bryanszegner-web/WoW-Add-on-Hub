@@ -24,12 +24,26 @@ from dataclasses import asdict, dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
 
 REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+WOWI_SLUG_RE = re.compile(r"^wowi:\d+$", re.IGNORECASE)
+TUKUI_SLUG_RE = re.compile(r"^tukui:[a-z0-9_-]+$", re.IGNORECASE)
 
 TRUSTED_DOWNLOAD_HOSTS = {
     "github.com",
     "codeload.github.com",
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
+}
+
+TRUSTED_WOWI_HOSTS = {
+    "cdn.wowinterface.com",
+    "www.wowinterface.com",
+    "wowinterface.com",
+}
+
+TRUSTED_TUKUI_HOSTS = {
+    "api.tukui.org",
+    "tukui.org",
+    "www.tukui.org",
 }
 
 MAX_ARCHIVE_BYTES = 100 * 1024 * 1024  # 100 MB
@@ -159,12 +173,30 @@ def validate_repo_slug(repo: str) -> str:
     return cleaned
 
 
-def is_trusted_download_url(url: str) -> bool:
+def validate_install_target(target: str) -> str:
+    cleaned = (target or "").strip().strip("/")
+    if ".." in cleaned:
+        raise ValueError(f"Invalid add-on identifier: {target!r}")
+    if WOWI_SLUG_RE.match(cleaned) or TUKUI_SLUG_RE.match(cleaned):
+        return cleaned.lower()
+    if REPO_SLUG_RE.match(cleaned):
+        return cleaned
+    raise ValueError(f"Invalid add-on identifier: {target!r}")
+
+
+def is_trusted_download_url(url: str, provider: str = "github") -> bool:
     try:
         parsed = urllib.parse.urlparse(url)
     except Exception:
         return False
-    return parsed.scheme == "https" and (parsed.hostname or "").lower() in TRUSTED_DOWNLOAD_HOSTS
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https":
+        return False
+    if provider == "wowi":
+        return host in TRUSTED_WOWI_HOSTS
+    if provider == "tukui":
+        return host in TRUSTED_TUKUI_HOSTS
+    return host in TRUSTED_DOWNLOAD_HOSTS
 
 
 def _classify_filename(rel_path: str) -> Tuple[Optional[str], str, str]:
@@ -385,9 +417,64 @@ class AddonSecurityScreener:
 
         return _compute_verdict(findings, repo=repo, stage="pre_download", trust_signals=trust_signals)
 
+    def screen_wowi_addon(self, target: str, details: Dict) -> ScreeningReport:
+        """Screen WoWInterface metadata and download URL BEFORE downloading the zip."""
+        target = validate_install_target(target)
+        findings: List[ScreeningFinding] = []
+        download_url = details.get("download_url") or ""
+        downloads = int(details.get("downloads") or 0)
+        favorites = int(details.get("favorites") or 0)
+
+        trust_signals: Dict = {
+            "repo": target,
+            "latest_version": details.get("version"),
+            "downloads": downloads,
+            "stars": favorites,
+            "checksum_md5": bool(details.get("checksum")),
+        }
+
+        if not is_trusted_download_url(download_url, provider="wowi"):
+            findings.append(
+                ScreeningFinding(
+                    "critical",
+                    "untrusted_download_url",
+                    "WoWInterface download URL does not point to a trusted WoWInterface HTTPS host.",
+                    detail=download_url,
+                )
+            )
+        if downloads < 50:
+            findings.append(
+                ScreeningFinding(
+                    "warning",
+                    "low_community_vetting",
+                    f"WoWInterface add-on has low download count ({downloads}).",
+                )
+            )
+        return _compute_verdict(findings, repo=target, stage="pre_download", trust_signals=trust_signals)
+
+    def screen_tukui_addon(self, target: str, details: Dict) -> ScreeningReport:
+        """Screen Tukui metadata and download URL BEFORE downloading the zip."""
+        target = validate_install_target(target)
+        findings: List[ScreeningFinding] = []
+        download_url = details.get("download_url") or ""
+        trust_signals: Dict = {
+            "repo": target,
+            "latest_version": details.get("version"),
+        }
+        if not is_trusted_download_url(download_url, provider="tukui"):
+            findings.append(
+                ScreeningFinding(
+                    "critical",
+                    "untrusted_download_url",
+                    "Tukui download URL does not point to a trusted Tukui HTTPS host.",
+                    detail=download_url,
+                )
+            )
+        return _compute_verdict(findings, repo=target, stage="pre_download", trust_signals=trust_signals)
+
     def screen_zip_bytes(self, repo: str, zip_bytes: bytes) -> ScreeningReport:
         """Screen downloaded zip bytes in memory BEFORE extracting to disk."""
-        repo = validate_repo_slug(repo)
+        repo = validate_install_target(repo)
         findings: List[ScreeningFinding] = []
         trust_signals: Dict = {"repo": repo, "archive_bytes": len(zip_bytes)}
 

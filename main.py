@@ -2,6 +2,7 @@ import base64
 import concurrent.futures
 import csv
 import ctypes
+import hashlib
 import inspect
 import io
 import json
@@ -34,6 +35,7 @@ from pydantic import BaseModel
 from src.app_updater import AppSelfUpdater
 from src.github_client import GitHubAPIClient, GitHubRateLimitError
 from src.preview import AddonPreviewService, normalize_repo_input
+from src.providers import TukuiProvider, WoWInterfaceProvider
 from src.screener import AddonSecurityScreener, ScreeningReport, validate_repo_slug
 from src.version import APP_REPO, APP_VERSION
 
@@ -342,50 +344,58 @@ class GitHubSearchProvider(AddonSearchProvider):
         return detected
 
     def search(self, query: str, flavor: str = "retail", limit: int = 15, strict: bool = True) -> List[AddonListing]:
-        q_str = f"{query} topic:world-of-warcraft-addon"
-        if strict and flavor == "forever":
-            q_str = f"{query} forever topic:world-of-warcraft-addon"
-        params = urllib.parse.urlencode({
-            "q": q_str,
-            "sort": "stars",
-            "order": "desc",
-            "per_page": min(30, max(limit * 2, limit)) if strict else limit,
-        })
-        url = f"https://api.github.com/search/repositories?{params}"
-        if self._http_get_json is not None:
-            data = self._http_get_json(url)
-        else:
-            req = urllib.request.Request(url, headers=self.headers)
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-
+        topic_filters = ["topic:world-of-warcraft-addon", "topic:wow-addon", "topic:world-of-warcraft"]
         results: List[AddonListing] = []
-        for item in data.get("items", []):
-            inferred = self._infer_github_flavors(item)
-            if strict and inferred:
-                if flavor == "retail" and "mainline" not in inferred:
-                    continue
-                if flavor == "classic" and "classic" not in inferred:
-                    continue
-                if flavor == "forever" and "forever" not in inferred:
-                    continue
-            elif strict and flavor == "forever":
-                continue
+        seen_ids = set()
 
-            results.append(
-                AddonListing(
-                    provider=self.provider_name,
-                    provider_id=item["full_name"],
-                    name=item["name"],
-                    author=item["owner"]["login"],
-                    summary=item.get("description") or "GitHub WoW Add-on",
-                    stars=item.get("stargazers_count", 0),
-                    install_target=item["full_name"],
-                    flavors=inferred,
+        for topic_expr in topic_filters:
+            q_str = f"{query} {topic_expr}"
+            if strict and flavor == "forever":
+                q_str = f"{query} forever {topic_expr}"
+            params = urllib.parse.urlencode({
+                "q": q_str,
+                "sort": "stars",
+                "order": "desc",
+                "per_page": min(25, max(limit * 2, limit)) if strict else limit,
+            })
+            url = f"https://api.github.com/search/repositories?{params}"
+            if self._http_get_json is not None:
+                data = self._http_get_json(url)
+            else:
+                req = urllib.request.Request(url, headers=self.headers)
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+
+            for item in data.get("items", []):
+                full_name = item["full_name"]
+                if full_name.lower() in seen_ids:
+                    continue
+                inferred = self._infer_github_flavors(item)
+                if strict and inferred:
+                    if flavor == "retail" and "mainline" not in inferred:
+                        continue
+                    if flavor == "classic" and "classic" not in inferred:
+                        continue
+                    if flavor == "forever" and "forever" not in inferred:
+                        continue
+                elif strict and flavor == "forever":
+                    continue
+
+                seen_ids.add(full_name.lower())
+                results.append(
+                    AddonListing(
+                        provider=self.provider_name,
+                        provider_id=full_name,
+                        name=item["name"],
+                        author=item["owner"]["login"],
+                        summary=item.get("description") or "GitHub WoW Add-on",
+                        stars=item.get("stargazers_count", 0),
+                        install_target=full_name,
+                        flavors=inferred,
+                    )
                 )
-            )
-            if len(results) >= limit:
-                break
+                if len(results) >= limit:
+                    return results
         return results
 
 
@@ -409,7 +419,8 @@ class AddonDirectoryEngine:
         self.last_warning = None
         for provider in self.providers:
             try:
-                for hit in provider.search(query=query, flavor=flavor, limit=limit_per_provider, strict=strict):
+                for raw_hit in provider.search(query=query, flavor=flavor, limit=limit_per_provider, strict=strict):
+                    hit = AddonListing(**raw_hit) if isinstance(raw_hit, dict) else raw_hit
                     key = hit.install_target.lower()
                     if key not in seen:
                         seen.add(key)
@@ -434,7 +445,14 @@ class ScreeningConfirmationRequired(Exception):
 
 
 class GitHubAddonUpdater:
-    def __init__(self, conn: sqlite3.Connection, token: Optional[str] = None, http_get_json=None):
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        token: Optional[str] = None,
+        http_get_json=None,
+        wowi_provider: Optional[WoWInterfaceProvider] = None,
+        tukui_provider: Optional[TukuiProvider] = None,
+    ):
         self.conn = conn
         self.headers = {
             "Accept": "application/vnd.github+json",
@@ -443,6 +461,8 @@ class GitHubAddonUpdater:
         if token:
             self.headers["Authorization"] = f"Bearer {token}"
         self._custom_get_json = http_get_json
+        self.wowi_provider = wowi_provider
+        self.tukui_provider = tukui_provider
         self.screener = AddonSecurityScreener(headers=self.headers, http_get_json=self._get_json)
 
     def _get_json(self, url: str) -> Dict:
@@ -468,6 +488,36 @@ class GitHubAddonUpdater:
 
     def get_latest_release(self, repo: str, flavor: str = "retail") -> Dict:
         repo = normalize_repo_input(repo)
+        if repo.startswith("wowi:"):
+            if not self.wowi_provider:
+                raise ValueError("WoWInterface provider is not configured.")
+            addon_id = repo.split(":", 1)[1]
+            details = self.wowi_provider.get_file_details(addon_id)
+            return {
+                "repo": repo,
+                "provider": "wowi",
+                "version": details["version"],
+                "asset_name": details["file_name"],
+                "asset_size": 0,
+                "download_url": details["download_url"],
+                "checksum": details.get("checksum") or "",
+                "details": details,
+            }
+        if repo.startswith("tukui:"):
+            if not self.tukui_provider:
+                raise ValueError("Tukui provider is not configured.")
+            slug = repo.split(":", 1)[1]
+            details = self.tukui_provider.get_addon_details(slug)
+            return {
+                "repo": repo,
+                "provider": "tukui",
+                "version": details["version"],
+                "asset_name": f"{slug}-{details['version']}.zip",
+                "asset_size": 0,
+                "download_url": details["download_url"],
+                "details": details,
+            }
+
         url = f"https://api.github.com/repos/{repo}/releases/latest"
         release = self._get_json(url)
         asset = self._select_asset(release.get("assets", []), flavor)
@@ -475,6 +525,7 @@ class GitHubAddonUpdater:
             raise ValueError(f"No packaged .zip release asset found for {repo}")
         return {
             "repo": repo,
+            "provider": "github",
             "version": release.get("tag_name", "0.0.0"),
             "asset_name": asset["name"],
             "asset_size": asset.get("size", 0),
@@ -483,7 +534,12 @@ class GitHubAddonUpdater:
 
     def screen_repo(self, repo: str, flavor: str = "retail") -> ScreeningReport:
         release = self.get_latest_release(repo, flavor=flavor)
-        report = self.screener.screen_github_repo(repo, release_info=release)
+        provider = release.get("provider", "github")
+        if provider == "wowi":
+            return self.screener.screen_wowi_addon(release["repo"], release["details"])
+        if provider == "tukui":
+            return self.screener.screen_tukui_addon(release["repo"], release["details"])
+        report = self.screener.screen_github_repo(release["repo"], release_info=release)
         report.trust_signals["latest_version"] = release["version"]
         return report
 
@@ -650,9 +706,16 @@ class GitHubAddonUpdater:
             raise FileNotFoundError(f"WoW AddOns directory does not exist: {addons_path}")
 
         release = self.get_latest_release(repo, flavor=flavor)
+        provider = release.get("provider", "github")
 
         # Stage 1: Screen repository & release metadata BEFORE downloading archive bytes
-        pre_report = self.screener.screen_github_repo(repo, release_info=release)
+        if provider == "wowi":
+            pre_report = self.screener.screen_wowi_addon(repo, release["details"])
+        elif provider == "tukui":
+            pre_report = self.screener.screen_tukui_addon(repo, release["details"])
+        else:
+            pre_report = self.screener.screen_github_repo(repo, release_info=release)
+
         if pre_report.verdict == "BLOCKED":
             raise SecurityScreeningError(pre_report)
         if pre_report.requires_confirmation and not force:
@@ -661,6 +724,12 @@ class GitHubAddonUpdater:
         req = urllib.request.Request(release["download_url"], headers={"User-Agent": self.headers["User-Agent"]})
         with urllib.request.urlopen(req, timeout=30) as resp:
             zip_bytes = resp.read(100 * 1024 * 1024 + 1)
+
+        expected_md5 = release.get("checksum") or ""
+        if provider == "wowi" and expected_md5:
+            actual_md5 = hashlib.md5(zip_bytes).hexdigest().lower()
+            if actual_md5 != expected_md5:
+                raise ValueError(f"WoWInterface MD5 checksum mismatch for {repo}")
 
         return self.install_zip_bytes(
             zip_bytes=zip_bytes,
@@ -703,8 +772,17 @@ active_token = (saved_token_row[0] if saved_token_row and saved_token_row[0] els
 
 github_client = GitHubAPIClient(db_conn, token=active_token)
 catalog_provider = LocalCatalogProvider(db_conn)
+wowi_provider = WoWInterfaceProvider(
+    db_conn,
+    http_get_text=lambda u, ttl=1800: github_client.get_text(u, timeout=20, ttl_seconds=ttl, is_github_api=False),
+)
+tukui_provider = TukuiProvider(
+    http_get_text=lambda u, ttl=1800: github_client.get_text(u, timeout=15, ttl_seconds=ttl, is_github_api=False),
+)
 directory_engine = AddonDirectoryEngine()
 directory_engine.register_provider(catalog_provider)
+directory_engine.register_provider(wowi_provider)
+directory_engine.register_provider(tukui_provider)
 directory_engine.register_provider(
     GitHubSearchProvider(
         token=active_token,
@@ -715,6 +793,8 @@ updater_service = GitHubAddonUpdater(
     db_conn,
     token=active_token,
     http_get_json=lambda u: github_client.get_json(u, ttl_seconds=900),
+    wowi_provider=wowi_provider,
+    tukui_provider=tukui_provider,
 )
 preview_service = AddonPreviewService(
     headers=github_client.get_headers(),
@@ -728,6 +808,10 @@ DETECTED_PATHS = detect_wow_installations()
 async def lifespan(app: FastAPI):
     try:
         catalog_provider.sync_from_csv_url(COMMUNITY_CATALOG_CSV)
+    except Exception:
+        pass
+    try:
+        wowi_provider.sync_catalog()
     except Exception:
         pass
     yield
@@ -914,7 +998,14 @@ def search_addons(
 @app.get("/api/preview")
 def preview_addon(repo: str = Query(...)):
     try:
-        return preview_service.get_preview(repo)
+        target = normalize_repo_input(repo)
+        if target.startswith("wowi:"):
+            details = wowi_provider.get_file_details(target.split(":", 1)[1])
+            return preview_service.get_wowi_preview(details)
+        if target.startswith("tukui:"):
+            details = tukui_provider.get_addon_details(target.split(":", 1)[1])
+            return preview_service.get_tukui_preview(details)
+        return preview_service.get_preview(target)
     except GitHubRateLimitError as err:
         raise HTTPException(status_code=429, detail=str(err))
     except urllib.error.HTTPError as err:
@@ -1551,10 +1642,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       modalTitle.innerHTML = 'Manual Add-on Install &amp; Import';
       modalBody.innerHTML = `
         <div class="section-box">
-          <h3>Option 1: Install from GitHub URL or owner/repo</h3>
-          <div class="meta" style="margin-bottom:8px;">For add-ons not listed in the directory search (tracks future updates automatically).</div>
+          <h3>Option 1: Install from GitHub, WoWInterface, or Tukui URL / ID</h3>
+          <div class="meta" style="margin-bottom:8px;">Supports GitHub (owner/repo or URL), WoWInterface (wowi:ID or URL), or Tukui (tukui:slug or URL).</div>
           <div class="bar" style="margin-bottom:0;">
-            <input id="manualRepoInput" class="path" placeholder="https://github.com/owner/repo or owner/repo" />
+            <input id="manualRepoInput" class="path" placeholder="https://github.com/owner/repo, wowi:3826, or tukui:elvui" />
             <button class="secondary" onclick="manualPreview()">Preview</button>
             <button class="secondary" onclick="manualScreen()">Screen</button>
             <button onclick="manualInstallRepo()">Install</button>
@@ -1656,10 +1747,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     function promptLinkRepo(folder, currentRepo) {
-      modalTitle.innerHTML = 'Link Add-on to GitHub Repository';
+      modalTitle.innerHTML = 'Link Add-on to Update Source';
       modalBody.innerHTML = `
-        <p>Manage updates for <strong>${escapeHtml(folder)}</strong> by linking it to a GitHub repository (leave blank to unlink).</p>
-        <input id="linkRepoInput" class="path" style="width:100%;" value="${escapeHtml(currentRepo || '')}" placeholder="https://github.com/owner/repo or owner/repo" />
+        <p>Manage updates for <strong>${escapeHtml(folder)}</strong> by linking it to GitHub, WoWInterface, or Tukui (leave blank to unlink).</p>
+        <input id="linkRepoInput" class="path" style="width:100%;" value="${escapeHtml(currentRepo || '')}" placeholder="owner/repo, wowi:3826, tukui:elvui, or full URL" />
       `;
       modalFooter.innerHTML = '';
 

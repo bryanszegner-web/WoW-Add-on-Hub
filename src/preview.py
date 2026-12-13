@@ -12,7 +12,7 @@ import urllib.request
 from typing import Callable, Dict, List, Optional
 
 from src.github_client import GitHubRateLimitError
-from src.screener import validate_repo_slug
+from src.screener import validate_install_target, validate_repo_slug
 
 MD_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 HTML_IMG_RE = re.compile(r"<img\b[^>]*\bsrc=[\"']([^\"']+)[\"'][^>]*>", re.IGNORECASE)
@@ -40,18 +40,45 @@ BADGE_SUBSTRINGS = (
 )
 
 
+BBCODE_TAG_RE = re.compile(r"\[/?[A-Za-z*]+(?:=[^\]]*)?\]")
+
+
+def strip_bbcode(text: str, max_chars: int = 900) -> str:
+    cleaned = BBCODE_TAG_RE.sub("", text or "").replace("\r\n", "\n").strip()
+    lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    out = "\n".join(lines)
+    if len(out) > max_chars:
+        out = out[: max_chars - 3].rstrip() + "..."
+    return out
+
+
 def normalize_repo_input(raw_input: str) -> str:
-    """Normalize a GitHub URL or 'owner/repo' string into a validated 'owner/repo' slug."""
+    """Normalize a GitHub/WoWInterface/Tukui URL or slug into a validated install target."""
     text = (raw_input or "").strip()
     if not text:
-        raise ValueError("Repository URL or owner/repo is required.")
+        raise ValueError("Repository URL or add-on identifier is required.")
 
-    if "://" in text or text.lower().startswith("github.com/"):
-        if not text.lower().startswith(("http://", "https://")):
+    low = text.lower()
+    if low.startswith(("wowi:", "tukui:")):
+        return validate_install_target(text)
+
+    if "://" in text or low.startswith(("github.com/", "www.github.com/", "wowinterface.com/", "www.wowinterface.com/", "tukui.org/", "www.tukui.org/")):
+        if not low.startswith(("http://", "https://")):
             text = "https://" + text
         parsed = urllib.parse.urlparse(text)
-        if (parsed.hostname or "").lower() not in {"github.com", "www.github.com"}:
-            raise ValueError("Only GitHub repository URLs (https://github.com/owner/repo) are supported.")
+        host = (parsed.hostname or "").lower()
+        if host in {"wowinterface.com", "www.wowinterface.com"}:
+            m = re.search(r"info(\d+)", parsed.path, re.IGNORECASE)
+            if not m:
+                raise ValueError(f"Could not extract WoWInterface add-on ID from URL: {raw_input}")
+            return validate_install_target(f"wowi:{m.group(1)}")
+        if host in {"tukui.org", "www.tukui.org"}:
+            parts = [p for p in parsed.path.strip("/").split("/") if p]
+            if not parts:
+                raise ValueError(f"Could not extract Tukui add-on slug from URL: {raw_input}")
+            return validate_install_target(f"tukui:{parts[-1].lower()}")
+        if host not in {"github.com", "www.github.com"}:
+            raise ValueError("Only GitHub, WoWInterface, and Tukui URLs or slugs are supported.")
         parts = [p for p in parsed.path.strip("/").split("/") if p]
         if len(parts) < 2:
             raise ValueError(f"Could not extract owner/repo from URL: {raw_input}")
@@ -312,5 +339,69 @@ class AddonPreviewService:
             "release_notes": _summarize_markdown(release_info.get("body") or "", max_chars=700),
             "readme_excerpt": _summarize_markdown(readme_text, max_chars=800),
             "toc_manifests": toc_manifests,
+            "images": images[:12],
+        }
+
+    def get_wowi_preview(self, details: Dict) -> Dict:
+        images = []
+        for im in details.get("images") or []:
+            if not isinstance(im, dict):
+                continue
+            url = im.get("imageUrl") or im.get("thumbUrl")
+            if url:
+                images.append({
+                    "url": url,
+                    "alt": (im.get("description") or "WoWInterface Screenshot").strip(),
+                    "source": "wowi",
+                })
+        overview = strip_bbcode(details.get("description") or "", max_chars=800)
+        changelog = strip_bbcode(details.get("changelog") or "", max_chars=500)
+        return {
+            "repo": details["target"],
+            "name": details["title"],
+            "author": details["author"],
+            "description": f"WoWInterface Add-on ({details.get('downloads', 0):,} downloads)",
+            "html_url": f"https://www.wowinterface.com/downloads/info{details['id']}.html",
+            "homepage": "",
+            "stars": int(details.get("favorites") or 0),
+            "forks": 0,
+            "license": "",
+            "topics": [],
+            "latest_version": details.get("version") or "",
+            "has_zip_release": bool(details.get("download_url")),
+            "release_notes": changelog or overview,
+            "readme_excerpt": overview,
+            "toc_manifests": details.get("toc_paths") or [],
+            "images": images[:12],
+        }
+
+    def get_tukui_preview(self, details: Dict) -> Dict:
+        images = []
+        seen = set()
+        for url in [details.get("screenshot_url")] + list(details.get("gallery_url") or []):
+            if url and url not in seen:
+                seen.add(url)
+                images.append({
+                    "url": url,
+                    "alt": f"{details['name']} Screenshot",
+                    "source": "tukui",
+                })
+        desc_text = _summarize_markdown(details.get("desc") or details.get("small_desc") or "", max_chars=900)
+        return {
+            "repo": details["target"],
+            "name": details["name"],
+            "author": details["author"],
+            "description": details.get("small_desc") or "Tukui / ElvUI Suite",
+            "html_url": details.get("web_url") or "",
+            "homepage": details.get("web_url") or "",
+            "stars": 0,
+            "forks": 0,
+            "license": "",
+            "topics": details.get("flavors") or [],
+            "latest_version": details.get("version") or "",
+            "has_zip_release": bool(details.get("download_url")),
+            "release_notes": desc_text,
+            "readme_excerpt": desc_text,
+            "toc_manifests": details.get("directories") or [],
             "images": images[:12],
         }

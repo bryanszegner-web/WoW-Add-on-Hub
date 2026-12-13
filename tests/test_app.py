@@ -243,7 +243,9 @@ def test_fastapi_screening_install_and_uninstall(monkeypatch):
 
             return _urlopen
 
-        with patch.object(main.catalog_provider, "sync_from_csv_url", return_value=0):
+        with patch.object(main.catalog_provider, "sync_from_csv_url", return_value=0), patch.object(
+            main.wowi_provider, "sync_catalog", return_value=0
+        ):
             with TestClient(main.app) as client:
                 # Icon, dashboard, and WoW Forever flavor support
                 dash = client.get("/")
@@ -278,7 +280,9 @@ def test_fastapi_screening_install_and_uninstall(monkeypatch):
                             ("dev/Deadly-Forever", "Deadly-Forever", "dev", "Forever compatible", "classic,forever"),
                         ],
                     )
-                with patch.object(main.GitHubSearchProvider, "search", return_value=[]):
+                with patch.object(main.GitHubSearchProvider, "search", return_value=[]), patch.object(
+                    main.tukui_provider, "search", return_value=[]
+                ):
                     sr_retail = client.get("/api/search", params={"q": "Deadly", "flavor": "retail", "strict": "true"})
                     assert sr_retail.status_code == 200
                     assert {r["provider_id"] for r in sr_retail.json()["results"]} == {
@@ -595,7 +599,9 @@ def test_preview_gallery_and_manual_install_and_linking(monkeypatch):
             "BadLocal/dropper.bat": "@echo off\n",
         })
 
-        with patch.object(main.catalog_provider, "sync_from_csv_url", return_value=0):
+        with patch.object(main.catalog_provider, "sync_from_csv_url", return_value=0), patch.object(
+            main.wowi_provider, "sync_catalog", return_value=0
+        ):
             with TestClient(main.app) as client:
                 with patch.object(main.preview_service, "get_preview", return_value=prev):
                     p_res = client.get("/api/preview", params={"repo": "https://github.com/alice/MyHud"})
@@ -717,7 +723,9 @@ def test_github_cache_rate_limit_fallback_and_settings(monkeypatch):
             del sys.modules["main"]
         import main  # noqa: E402
 
-        with patch.object(main.catalog_provider, "sync_from_csv_url", return_value=0):
+        with patch.object(main.catalog_provider, "sync_from_csv_url", return_value=0), patch.object(
+            main.wowi_provider, "sync_catalog", return_value=0
+        ):
             with TestClient(main.app) as client:
                 with patch.object(main.github_client, "get_json", return_value={}):
                     save_res = client.post("/api/settings", json={"github_token": "ghp_test123"})
@@ -734,6 +742,162 @@ def test_github_cache_rate_limit_fallback_and_settings(monkeypatch):
 
                 cache_res = client.post("/api/cache/clear")
                 assert cache_res.status_code == 200
+
+
+def test_wowi_tukui_and_broader_github_providers(monkeypatch):
+    import hashlib
+    import sqlite3
+    from src.preview import normalize_repo_input
+    from src.providers import TukuiProvider, WoWInterfaceProvider, map_patch_version_to_flavors
+
+    assert map_patch_version_to_flavors(["12.1.5", "1.60.1", "4.4.0"]) == ["classic", "forever", "mainline"]
+    assert normalize_repo_input("https://www.wowinterface.com/downloads/info3826-CTMod.html") == "wowi:3826"
+    assert normalize_repo_input("https://tukui.org/elvui") == "tukui:elvui"
+    assert normalize_repo_input("WoWi:3826") == "wowi:3826"
+
+    wowi_filelist = json.dumps([
+        {
+            "id": 3826,
+            "title": "CTMod",
+            "author": "DahkCeles",
+            "version": "11.0.2.3",
+            "addonStatus": "Live",
+            "downloads": 598794,
+            "favorites": 695,
+            "gameVersions": ["11.0.2", "4.4.0"],
+            "addons": [{"path": "CT_Core"}],
+        },
+        {
+            "id": 9999,
+            "title": "ForeverMod",
+            "author": "Tester",
+            "version": "1.60.1",
+            "addonStatus": "Live",
+            "downloads": 1200,
+            "favorites": 15,
+            "gameVersions": ["1.60.1"],
+            "addons": [{"path": "ForeverMod"}],
+        },
+    ])
+    wowi_details = json.dumps([
+        {
+            "id": 3826,
+            "title": "CTMod",
+            "author": "DahkCeles",
+            "version": "11.0.2.3",
+            "downloadUri": "https://cdn.wowinterface.com/downloads/getfile.php?id=3826",
+            "checksum": "",
+            "description": "[B]CTMod[/B] description",
+            "changeLog": "Bugfixes",
+            "downloads": 598794,
+            "favorites": 695,
+            "images": [{"imageUrl": "https://cdn-wow.mmoui.com/preview/pvw29.jpg", "description": "Main UI"}],
+            "fileName": "CTMod.zip",
+        }
+    ])
+
+    tukui_addons = json.dumps([
+        {
+            "slug": "elvui",
+            "name": "ElvUI",
+            "author": "Elv",
+            "version": "16.04",
+            "url": "https://api.tukui.org/v1/download/elvui/abc",
+            "patch": ["12.1.5", "1.60.1", "5.5.4"],
+            "small_desc": "Full UI replacement",
+            "desc": "ElvUI details",
+            "screenshot_url": "https://storage.tukui.org/ElvUI-1.jpg",
+            "gallery_url": ["https://storage.tukui.org/ElvUI-2.jpg"],
+            "directories": ["ElvUI"],
+        }
+    ])
+
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    wowi = WoWInterfaceProvider(
+        conn,
+        http_get_text=lambda u, ttl=0: wowi_filelist if "filelist.json" in u else wowi_details,
+    )
+    assert wowi.sync_catalog(force=True) == 2
+    retail_hits = wowi.search("CTMod", flavor="retail", strict=True)
+    assert len(retail_hits) == 1
+    assert retail_hits[0]["install_target"] == "wowi:3826"
+    assert wowi.search("CTMod", flavor="forever", strict=True) == []
+    assert len(wowi.search("ForeverMod", flavor="forever", strict=True)) == 1
+
+    tukui = TukuiProvider(http_get_text=lambda u, ttl=0: tukui_addons)
+    elv_hits = tukui.search("elvui", flavor="forever", strict=True)
+    assert len(elv_hits) == 1
+    assert elv_hits[0]["install_target"] == "tukui:elvui"
+
+    # End-to-end API preview, screening, MD5-verified install, and update check for wowi: & tukui:
+    ct_zip = _make_zip({
+        "CT_Core/CT_Core.toc": "## Title: CT_Core\n## Version: 11.0.2.3\n## Author: DahkCeles\n",
+        "CT_Core/Core.lua": "print('ct')\n",
+    })
+    ct_md5 = hashlib.md5(ct_zip).hexdigest()
+    wowi_details_with_md5 = json.dumps([
+        {
+            **json.loads(wowi_details)[0],
+            "checksum": ct_md5,
+        }
+    ])
+
+    with tempfile.TemporaryDirectory() as tmp_appdata, tempfile.TemporaryDirectory() as wow_tmp:
+        monkeypatch.setenv("LOCALAPPDATA", tmp_appdata)
+        monkeypatch.setenv("APPDATA", tmp_appdata)
+        if "main" in sys.modules:
+            del sys.modules["main"]
+        import main  # noqa: E402
+
+        addons_dir = Path(wow_tmp) / "_retail_" / "Interface" / "AddOns"
+        addons_dir.mkdir(parents=True)
+
+        class FakeResp:
+            def __init__(self, payload: bytes):
+                self._payload = payload
+
+            def read(self, n=-1):
+                return self._payload if n == -1 else self._payload[:n]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+        with patch.object(main.catalog_provider, "sync_from_csv_url", return_value=0), patch.object(
+            main.wowi_provider, "sync_catalog", return_value=0
+        ):
+            main.wowi_provider._http_get_text = lambda u, ttl=0: wowi_details_with_md5
+            main.tukui_provider._http_get_text = lambda u, ttl=0: tukui_addons
+
+            with TestClient(main.app) as client:
+                prev_wowi = client.get("/api/preview", params={"repo": "wowi:3826"})
+                assert prev_wowi.status_code == 200
+                assert prev_wowi.json()["images"][0]["url"] == "https://cdn-wow.mmoui.com/preview/pvw29.jpg"
+
+                prev_tukui = client.get("/api/preview", params={"repo": "https://tukui.org/elvui"})
+                assert prev_tukui.status_code == 200
+                assert prev_tukui.json()["repo"] == "tukui:elvui"
+                assert len(prev_tukui.json()["images"]) == 2
+
+                scr_wowi = client.post("/api/screen", json={"repo": "wowi:3826", "flavor": "retail"})
+                assert scr_wowi.status_code == 200
+                assert scr_wowi.json()["verdict"] == "SAFE"
+
+                with patch("urllib.request.urlopen", return_value=FakeResp(ct_zip)):
+                    inst = client.post("/api/install", json={
+                        "repo": "wowi:3826",
+                        "addons_path": str(addons_dir),
+                        "flavor": "retail",
+                    })
+                    assert inst.status_code == 200
+                    assert inst.json()["installed_folders"] == ["CT_Core"]
+
+                upd = client.get("/api/check-updates", params={"addons_path": str(addons_dir), "flavor": "retail"})
+                assert upd.status_code == 200
+                assert upd.json()["count"] == 0
+
 
 
 
