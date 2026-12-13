@@ -5,13 +5,13 @@ Native desktop World of Warcraft add-on manager built with FastAPI and pywebview
 ## Download & Install (Windows)
 
 From the [GitHub Releases](../../releases) page, download either:
-- **`WoWAddonHub-Setup-1.2.0.exe`** *(Recommended)* — Windows Setup Wizard that installs to `%LOCALAPPDATA%\Programs\WoW Add-on Hub`, creates Start Menu & Desktop shortcuts, and registers a standard Windows uninstaller.
+- **`WoWAddonHub-Setup-1.3.0.exe`** *(Recommended)* — Windows Setup Wizard that installs to `%LOCALAPPDATA%\Programs\WoW Add-on Hub`, creates Start Menu & Desktop shortcuts, and registers a standard Windows uninstaller.
 - **`WoWAddonHub.exe`** — Standalone portable executable with no installation required.
 
 Verify your download against `SHA256SUMS.txt` in PowerShell:
 
 ```powershell
-Get-FileHash .\WoWAddonHub-Setup-1.2.0.exe -Algorithm SHA256
+Get-FileHash .\WoWAddonHub-Setup-1.3.0.exe -Algorithm SHA256
 ```
 
 ## Features
@@ -36,14 +36,14 @@ python build_exe.py
 
 This outputs:
 - `dist/WoWAddonHub.exe` (portable binary)
-- `dist/WoWAddonHub-Setup-1.2.0.exe` (Windows installer — uses Inno Setup 6 if installed, otherwise builds the native Setup Wizard)
+- `dist/WoWAddonHub-Setup-1.3.0.exe` (Windows installer — uses Inno Setup 6 if installed, otherwise builds the native Setup Wizard)
 - `dist/SHA256SUMS.txt`
 
 To publish a public GitHub Release automatically:
 
 ```powershell
-git tag v1.2.0
-git push origin v1.2.0
+git tag v1.3.0
+git push origin v1.3.0
 ```
 
 ## Running Tests
