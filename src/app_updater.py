@@ -53,9 +53,17 @@ def detect_install_mode(exe_path: Optional[Path] = None, frozen: Optional[bool] 
     if not is_frozen:
         return "source"
     current = (exe_path or Path(sys.executable)).resolve()
-    if (current.parent / "Uninstall.exe").is_file():
+    if (current.parent / "Uninstall.exe").is_file() or (current.parent / "unins000.exe").is_file():
         return "installer"
     return "portable"
+
+
+def is_inno_setup_installer(exe_path: Path) -> bool:
+    try:
+        data = exe_path.read_bytes()
+    except OSError:
+        return False
+    return b"Inno Setup" in data
 
 
 class AppSelfUpdater:
@@ -67,6 +75,7 @@ class AppSelfUpdater:
         current_version: str = APP_VERSION,
         token: Optional[str] = None,
         http_get_bytes: Optional[Callable[[str], bytes]] = None,
+        web_redirect_resolver: Optional[Callable[[str], str]] = None,
     ):
         self.repo = repo
         self.current_version = current_version
@@ -77,11 +86,66 @@ class AppSelfUpdater:
         if token:
             self.headers["Authorization"] = f"Bearer {token}"
         self._http_get_bytes = http_get_bytes or self._default_get_bytes
+        self._web_redirect_resolver = web_redirect_resolver or self._default_resolve_redirect
 
     def _default_get_bytes(self, url: str) -> bytes:
         req = urllib.request.Request(url, headers=self.headers)
         with urllib.request.urlopen(req, timeout=30) as resp:
             return resp.read(MAX_APP_BINARY_BYTES + 1)
+
+    def _default_resolve_redirect(self, url: str) -> str:
+        req = urllib.request.Request(url, headers={"User-Agent": self.headers["User-Agent"]})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.geturl()
+
+    def _check_via_web_fallback(self, install_mode: str) -> Optional[Dict]:
+        latest_web_url = f"https://github.com/{self.repo}/releases/latest"
+        final_url = self._web_redirect_resolver(latest_web_url)
+        match = re.search(r"/releases/tag/([^/?#]+)", final_url or "")
+        if not match:
+            return None
+        latest_tag = match.group(1).strip()
+        clean_ver = latest_tag.lstrip("vV")
+
+        checksum_url = f"https://github.com/{self.repo}/releases/download/{latest_tag}/SHA256SUMS.txt"
+        sums_ok = False
+        exe_names = []
+        try:
+            sums_text = self._http_get_bytes(checksum_url).decode("utf-8", errors="replace")
+            checksums = parse_sha256sums(sums_text)
+            exe_names = [name for name in checksums.keys() if name.lower().endswith(".exe")]
+            sums_ok = bool(checksums)
+        except Exception:
+            sums_ok = False
+
+        if not exe_names:
+            exe_names = [f"WoWAddonHub-Setup-{clean_ver}.exe", "WoWAddonHub.exe"]
+
+        assets = [
+            {
+                "name": name,
+                "size": 0,
+                "browser_download_url": f"https://github.com/{self.repo}/releases/download/{latest_tag}/{name}",
+            }
+            for name in exe_names
+        ]
+        chosen = self._select_release_asset(assets, install_mode)
+        update_available = bool(chosen) and is_newer_version(latest_tag, self.current_version)
+
+        return {
+            "checked": True,
+            "fallback": "web",
+            "current_version": self.current_version,
+            "latest_version": clean_ver,
+            "latest_tag": latest_tag,
+            "update_available": update_available,
+            "mode": install_mode,
+            "release_url": f"https://github.com/{self.repo}/releases/tag/{latest_tag}",
+            "asset_name": chosen["name"] if chosen else None,
+            "asset_size": 0,
+            "download_url": chosen["browser_download_url"] if chosen else None,
+            "checksum_url": checksum_url if sums_ok else None,
+        }
 
     def _select_release_asset(self, assets: list, mode: str) -> Optional[Dict]:
         exes = [a for a in assets if a.get("name", "").lower().endswith(".exe")]
@@ -100,6 +164,12 @@ class AppSelfUpdater:
         try:
             release = json.loads(self._http_get_bytes(url).decode("utf-8"))
         except urllib.error.HTTPError as err:
+            try:
+                fallback = self._check_via_web_fallback(install_mode)
+                if fallback is not None:
+                    return fallback
+            except Exception:
+                pass
             return {
                 "checked": False,
                 "current_version": self.current_version,
@@ -109,6 +179,12 @@ class AppSelfUpdater:
                 "error": f"HTTP {err.code}: {err.reason}",
             }
         except Exception as exc:
+            try:
+                fallback = self._check_via_web_fallback(install_mode)
+                if fallback is not None:
+                    return fallback
+            except Exception:
+                pass
             return {
                 "checked": False,
                 "current_version": self.current_version,
@@ -179,14 +255,25 @@ class AppSelfUpdater:
             | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         )
         if mode == "installer":
-            subprocess.Popen(
-                [
+            if is_inno_setup_installer(downloaded_path):
+                cmd = [
+                    str(downloaded_path),
+                    "/VERYSILENT",
+                    "/SUPPRESSMSGBOXES",
+                    "/NORESTART",
+                    "/CLOSEAPPLICATIONS",
+                    f"/DIR={exe_path.parent}",
+                ]
+            else:
+                cmd = [
                     str(downloaded_path),
                     "--silent",
                     "--install-dir",
                     str(exe_path.parent),
                     "--launch",
-                ],
+                ]
+            subprocess.Popen(
+                cmd,
                 cwd=str(downloaded_path.parent),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,

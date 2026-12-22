@@ -1336,3 +1336,59 @@ def test_update_errors_path_norm_auto_match_stale_wowi_and_batch_caution(monkeyp
                         assert upd2.status_code == 200
                         assert upd2.json()["updated_count"] == 1
                         assert upd2.json()["needs_confirmation"] == []
+
+
+def test_app_self_updater_web_fallback_and_inno_mode():
+    import urllib.error
+    from email.message import Message
+    from src.app_updater import AppSelfUpdater, detect_install_mode, is_inno_setup_installer
+
+    def fail_api_get_bytes(url: str) -> bytes:
+        if "api.github.com" in url:
+            hdrs = Message()
+            raise urllib.error.HTTPError(url, 403, "rate limit exceeded", hdrs, None)
+        if url.endswith("SHA256SUMS.txt"):
+            return (
+                ("a" * 64) + "  WoWAddonHub-Setup-1.3.1.exe\n"
+                + ("b" * 64) + "  WoWAddonHub.exe\n"
+            ).encode("utf-8")
+        raise RuntimeError(f"Unexpected URL: {url}")
+
+    updater = AppSelfUpdater(
+        current_version="1.3.0",
+        http_get_bytes=fail_api_get_bytes,
+        web_redirect_resolver=lambda u: "https://github.com/bryanszegner-web/WoW-Add-on-Hub/releases/tag/v1.3.1",
+    )
+    info = updater.check_for_update(mode="installer")
+    assert info["checked"] is True
+    assert info["fallback"] == "web"
+    assert info["update_available"] is True
+    assert info["latest_version"] == "1.3.1"
+    assert info["asset_name"] == "WoWAddonHub-Setup-1.3.1.exe"
+    assert info["checksum_url"].endswith("/releases/download/v1.3.1/SHA256SUMS.txt")
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        d = Path(tmp_dir)
+        exe = d / "WoWAddonHub.exe"
+        exe.write_bytes(b"exe")
+        assert detect_install_mode(exe, frozen=True) == "portable"
+        (d / "unins000.exe").write_bytes(b"unins")
+        assert detect_install_mode(exe, frozen=True) == "installer"
+
+        inno_setup = d / "WoWAddonHub-Setup-1.3.1.exe"
+        inno_setup.write_bytes(b"MZ...Inno Setup Setup Data...")
+        native_setup = d / "NativeSetup.exe"
+        native_setup.write_bytes(b"MZ...PyInstaller...")
+        assert is_inno_setup_installer(inno_setup) is True
+        assert is_inno_setup_installer(native_setup) is False
+
+        with patch("sys.platform", "win32"), patch("subprocess.Popen") as mock_popen:
+            updater.launch_update(inno_setup, mode="installer", current_exe=exe)
+            args_inno = mock_popen.call_args[0][0]
+            assert "/VERYSILENT" in args_inno
+            assert f"/DIR={d}" in args_inno
+
+            updater.launch_update(native_setup, mode="installer", current_exe=exe)
+            args_native = mock_popen.call_args[0][0]
+            assert "--silent" in args_native
+            assert "--install-dir" in args_native

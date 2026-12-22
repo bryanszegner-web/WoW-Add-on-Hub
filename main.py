@@ -1895,7 +1895,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="brand">
         <img src="/assets/icon.png" alt="WoW Add-on Hub Logo" />
         <h1>WoW Add-on Hub</h1>
-        <span id="appVersionBadge" class="badge"></span>
+        <span id="appVersionBadge" class="badge" style="cursor:pointer;" title="Click to check for app updates" onclick="checkAppUpdate(true)"></span>
       </div>
       <div class="actions">
         <button id="appUpdateBtn" class="warning" style="display:none;" onclick="promptAppUpdate()"></button>
@@ -1972,10 +1972,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       modalFooter.innerHTML = '';
     }
 
-    async function checkAppUpdate() {
+    async function checkAppUpdate(verbose = false) {
+      if (verbose) {
+        statusEl.textContent = 'Checking for WoW Add-on Hub updates...';
+      }
       try {
         const res = await fetch('/api/app-update');
-        if (!res.ok) return;
+        if (!res.ok) {
+          if (verbose) statusEl.textContent = `App update check failed: HTTP ${res.status}`;
+          return;
+        }
         const data = await res.json();
         appUpdateInfo = data;
         if (data.current_version) {
@@ -1984,11 +1990,21 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         if (data.update_available) {
           appUpdateBtn.style.display = 'inline-block';
           appUpdateBtn.textContent = `Update App (v${data.latest_version})`;
+          if (verbose) statusEl.textContent = `App update available: v${data.latest_version} (current v${data.current_version}).`;
         } else {
           appUpdateBtn.style.display = 'none';
+          if (verbose) {
+            if (!data.checked) {
+              statusEl.textContent = `App update check failed: ${data.error || 'Unknown error'}`;
+            } else {
+              statusEl.textContent = `WoW Add-on Hub is up to date (v${data.current_version}).`;
+            }
+          }
         }
       } catch (e) {
-        // Ignore network/offline errors during startup app-update poll
+        if (verbose) {
+          statusEl.textContent = `App update check failed: ${e.message || e}`;
+        }
       }
     }
 
@@ -2200,6 +2216,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     async function checkAllUpdates(refresh = true) {
+      checkAppUpdate(false);
       const path = encodeURIComponent(document.getElementById('wowPath').value);
       const flavor = document.getElementById('flavor').value;
       if (!path) return;
@@ -2639,6 +2656,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <div class="meta" style="margin-bottom:8px;">Current status: <strong>${escapeHtml(limitInfo)}</strong></div>
           <div class="meta" style="margin-bottom:8px;">Optional: paste a GitHub Personal Access Token (no repo scopes needed for public read access) to raise your limit from 60 to 5,000 requests/hour.</div>
           <input id="settingsTokenInput" type="password" class="path" style="width:100%;" placeholder="${rl.has_token ? 'Token saved (enter new token to replace, or leave blank & click Clear)' : 'ghp_... or github_pat_...'}" />
+        </div>
+        <div class="section-box">
+          <h3>Application Updates</h3>
+          <div class="meta" style="margin-bottom:8px;">Current version: <strong>${escapeHtml(appUpdateInfo && appUpdateInfo.current_version ? 'v' + appUpdateInfo.current_version : 'Unknown')}</strong>${appUpdateInfo && !appUpdateInfo.checked && appUpdateInfo.error ? ' | Last check error: ' + escapeHtml(appUpdateInfo.error) : ''}</div>
+          <button class="secondary" onclick="closeModal(); checkAppUpdate(true);">Check for App Update</button>
         </div>
         <div class="section-box">
           <h3>Release Channel</h3>
