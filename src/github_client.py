@@ -9,7 +9,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 
 class GitHubRateLimitError(RuntimeError):
@@ -46,9 +46,13 @@ class GitHubAPIClient:
                 CREATE TABLE IF NOT EXISTS github_cache (
                     url TEXT PRIMARY KEY,
                     payload TEXT NOT NULL,
-                    fetched_at REAL NOT NULL
+                    fetched_at REAL NOT NULL,
+                    etag TEXT
                 )
             """)
+            cols = [r[1] for r in self.conn.execute("PRAGMA table_info(github_cache)").fetchall()]
+            if cols and "etag" not in cols:
+                self.conn.execute("ALTER TABLE github_cache ADD COLUMN etag TEXT")
 
     @property
     def has_token(self) -> bool:
@@ -74,32 +78,39 @@ class GitHubAPIClient:
         with self._lock, self.conn:
             self.conn.execute("DELETE FROM github_cache")
 
-    def _read_cache(self, url: str, ttl_seconds: int) -> Optional[str]:
-        if ttl_seconds <= 0:
-            return None
+    def _read_cache_entry(self, url: str) -> Optional[Tuple[str, float, Optional[str]]]:
         with self._lock:
             row = self.conn.execute(
-                "SELECT payload, fetched_at FROM github_cache WHERE url = ?",
+                "SELECT payload, fetched_at, etag FROM github_cache WHERE url = ?",
                 (url,),
             ).fetchone()
         if not row:
             return None
-        payload, fetched_at = row
-        if (time.time() - float(fetched_at)) <= ttl_seconds:
+        return str(row[0]), float(row[1]), (str(row[2]) if row[2] else None)
+
+    def _read_cache(self, url: str, ttl_seconds: int) -> Optional[str]:
+        if ttl_seconds <= 0:
+            return None
+        entry = self._read_cache_entry(url)
+        if not entry:
+            return None
+        payload, fetched_at, _ = entry
+        if (time.time() - fetched_at) <= ttl_seconds:
             return payload
         return None
 
-    def _write_cache(self, url: str, payload: str) -> None:
+    def _write_cache(self, url: str, payload: str, etag: Optional[str] = None) -> None:
         with self._lock, self.conn:
             self.conn.execute(
                 """
-                INSERT INTO github_cache (url, payload, fetched_at)
-                VALUES (?, ?, ?)
+                INSERT INTO github_cache (url, payload, fetched_at, etag)
+                VALUES (?, ?, ?, ?)
                 ON CONFLICT(url) DO UPDATE SET
                     payload=excluded.payload,
-                    fetched_at=excluded.fetched_at
+                    fetched_at=excluded.fetched_at,
+                    etag=excluded.etag
                 """,
-                (url, payload, time.time()),
+                (url, payload, time.time(), etag),
             )
 
     def _update_rate_limit(self, headers) -> None:
@@ -128,19 +139,36 @@ class GitHubAPIClient:
         except Exception:
             return "soon"
 
-    def get_text(self, url: str, timeout: int = 15, ttl_seconds: int = 900, is_github_api: bool = True) -> str:
-        cached = self._read_cache(url, ttl_seconds)
-        if cached is not None:
-            return cached
+    def get_text(
+        self,
+        url: str,
+        timeout: int = 15,
+        ttl_seconds: int = 900,
+        is_github_api: bool = True,
+        use_etag: bool = True,
+    ) -> str:
+        entry = self._read_cache_entry(url)
+        if ttl_seconds > 0 and entry is not None:
+            if (time.time() - entry[1]) <= ttl_seconds:
+                return entry[0]
 
         headers = self.get_headers() if is_github_api else {"User-Agent": self.user_agent}
+        if is_github_api and use_etag and entry is not None and entry[2]:
+            headers["If-None-Match"] = entry[2]
         req = urllib.request.Request(url, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
+                resp_headers = getattr(resp, "headers", None)
                 if is_github_api:
-                    self._update_rate_limit(getattr(resp, "headers", None))
+                    self._update_rate_limit(resp_headers)
+                resp_etag = resp_headers.get("ETag") if resp_headers else None
                 text = resp.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as err:
+            if err.code == 304 and entry is not None:
+                if is_github_api:
+                    self._update_rate_limit(getattr(err, "headers", None))
+                self._write_cache(url, entry[0], etag=entry[2])
+                return entry[0]
             if is_github_api:
                 self._update_rate_limit(getattr(err, "headers", None))
             if err.code in (403, 429):
@@ -156,8 +184,8 @@ class GitHubAPIClient:
                     ) from err
             raise
 
-        if ttl_seconds > 0:
-            self._write_cache(url, text)
+        if ttl_seconds > 0 or resp_etag:
+            self._write_cache(url, text, etag=resp_etag)
         return text
 
     def get_json(self, url: str, timeout: int = 15, ttl_seconds: int = 900) -> Dict:

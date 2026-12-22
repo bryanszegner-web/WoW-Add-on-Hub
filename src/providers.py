@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import re
 import sqlite3
@@ -22,6 +23,31 @@ FLAVOR_CATALOG_TAGS: Dict[str, Set[str]] = {
     "classic": {"classic", "cata", "mists", "wrath", "bcc", "titan"},
     "forever": {"forever"},
 }
+
+
+def _format_epoch_ms_date(value) -> str:
+    """Convert epoch milliseconds (int/str) to YYYY-MM-DD (UTC), or '' if invalid."""
+    if value is None or value == "":
+        return ""
+    try:
+        ms = int(float(value))
+        if ms <= 0:
+            return ""
+        return dt.datetime.fromtimestamp(ms / 1000.0, tz=dt.timezone.utc).strftime("%Y-%m-%d")
+    except Exception:
+        return ""
+
+
+def _is_recent_date(date_str: str, max_age_days: int = 540) -> bool:
+    """Return True if YYYY-MM-DD date string is within max_age_days of today (UTC)."""
+    if not date_str:
+        return False
+    try:
+        parsed = dt.datetime.strptime(date_str[:10], "%Y-%m-%d").date()
+        today = dt.datetime.now(dt.timezone.utc).date()
+        return (today - parsed).days <= max_age_days
+    except Exception:
+        return False
 
 
 def map_patch_version_to_flavors(versions: Optional[List[str]]) -> List[str]:
@@ -73,14 +99,18 @@ class WoWInterfaceProvider:
     def _ensure_tables(self) -> None:
         with self._lock, self.conn:
             self.conn.execute("""
-                CREATE VIRTUAL TABLE IF NOT EXISTS wowi_fts USING fts5(
-                    provider_id, addon_id, name, author, summary, flavors, version, downloads, favorites, toc_paths
-                )
-            """)
-            self.conn.execute("""
                 CREATE TABLE IF NOT EXISTS provider_sync_meta (
                     source TEXT PRIMARY KEY,
                     synced_at REAL NOT NULL
+                )
+            """)
+            wowi_cols = [r[1] for r in self.conn.execute("PRAGMA table_info(wowi_fts)").fetchall()]
+            if wowi_cols and "last_updated" not in wowi_cols:
+                self.conn.execute("DROP TABLE wowi_fts")
+                self.conn.execute("DELETE FROM provider_sync_meta WHERE source = 'wowi'")
+            self.conn.execute("""
+                CREATE VIRTUAL TABLE IF NOT EXISTS wowi_fts USING fts5(
+                    provider_id, addon_id, name, author, summary, flavors, version, downloads, favorites, toc_paths, last_updated
                 )
             """)
 
@@ -117,6 +147,7 @@ class WoWInterfaceProvider:
             toc_paths = ",".join(
                 a.get("path", "") for a in (item.get("addons") or []) if isinstance(a, dict) and a.get("path")
             )
+            last_updated = _format_epoch_ms_date(item.get("lastUpdate"))
             summary = f"WoWInterface Add-on ({downloads:,} downloads)"
             rows.append((
                 f"wowi:{addon_id}",
@@ -129,6 +160,7 @@ class WoWInterfaceProvider:
                 str(downloads),
                 str(favorites),
                 toc_paths,
+                last_updated,
             ))
 
         if rows:
@@ -137,8 +169,8 @@ class WoWInterfaceProvider:
                 self.conn.executemany(
                     """
                     INSERT INTO wowi_fts (
-                        provider_id, addon_id, name, author, summary, flavors, version, downloads, favorites, toc_paths
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        provider_id, addon_id, name, author, summary, flavors, version, downloads, favorites, toc_paths, last_updated
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     rows,
                 )
@@ -167,7 +199,7 @@ class WoWInterfaceProvider:
         with self._lock:
             cursor = self.conn.execute(
                 """
-                SELECT provider_id, name, author, summary, flavors, favorites, downloads
+                SELECT provider_id, name, author, summary, flavors, favorites, downloads, version, last_updated, addon_id
                 FROM wowi_fts
                 WHERE wowi_fts MATCH ?
                 ORDER BY CAST(downloads AS INTEGER) DESC
@@ -177,11 +209,24 @@ class WoWInterfaceProvider:
             )
             rows = cursor.fetchall()
 
-        results = []
+        filtered = []
         for r in rows:
             row_flavors = [f.strip().lower() for f in (r[4] or "").split(",") if f.strip()]
             if allowed_tags and not (set(row_flavors) & allowed_tags):
                 continue
+            filtered.append((r, row_flavors))
+
+        filtered.sort(
+            key=lambda item: (
+                1 if _is_recent_date(item[0][8] or "") else 0,
+                int(item[0][6] or 0),
+                item[0][8] or "",
+            ),
+            reverse=True,
+        )
+
+        results = []
+        for r, row_flavors in filtered[:limit]:
             results.append({
                 "provider": self.provider_name,
                 "provider_id": r[0],
@@ -191,9 +236,10 @@ class WoWInterfaceProvider:
                 "stars": int(r[5] or 0),
                 "install_target": r[0],
                 "flavors": row_flavors,
+                "version": r[7] or "",
+                "last_updated": r[8] or "",
+                "wowi_id": r[9] or "",
             })
-            if len(results) >= limit:
-                break
         return results
 
     def get_indexed_toc_paths(self, addon_id: str) -> List[str]:
@@ -206,12 +252,13 @@ class WoWInterfaceProvider:
             return []
         return [p for p in row[0].split(",") if p]
 
-    def get_file_details(self, addon_id: str) -> Dict:
+    def get_file_details(self, addon_id: str, bypass_cache: bool = False) -> Dict:
         m_id = str(addon_id).strip()
         if not m_id.isdigit():
             raise ValueError(f"Invalid WoWInterface add-on ID: {addon_id!r}")
         url = WOWI_FILEDETAILS_URL.format(addon_id=m_id)
-        data = json.loads(self._http_get_text(url, 900))
+        ttl = 0 if bypass_cache else 900
+        data = json.loads(self._http_get_text(url, ttl))
         detail = data[0] if isinstance(data, list) and data else data
         if not isinstance(detail, dict) or not detail.get("downloadUri"):
             raise ValueError(f"WoWInterface details not found for ID {m_id}")
@@ -230,6 +277,7 @@ class WoWInterfaceProvider:
             "images": detail.get("images") or [],
             "file_name": detail.get("fileName") or f"wowi-{m_id}.zip",
             "toc_paths": self.get_indexed_toc_paths(m_id),
+            "last_updated": _format_epoch_ms_date(detail.get("lastUpdate")),
         }
 
 
@@ -249,10 +297,28 @@ class TukuiProvider:
         with urllib.request.urlopen(req, timeout=15) as resp:
             return resp.read().decode("utf-8", errors="replace")
 
-    def list_addons(self) -> List[Dict]:
-        raw = self._http_get_text(TUKUI_ADDONS_URL, 1800)
+    def list_addons(self, bypass_cache: bool = False) -> List[Dict]:
+        ttl = 0 if bypass_cache else 1800
+        raw = self._http_get_text(TUKUI_ADDONS_URL, ttl)
         items = json.loads(raw)
         return items if isinstance(items, list) else []
+
+    def find_by_directory(self, folder_name: str) -> Optional[Dict]:
+        target_name = (folder_name or "").strip().lower()
+        if not target_name:
+            return None
+        for item in self.list_addons():
+            dirs = [str(d).strip().lower() for d in (item.get("directories") or []) if d]
+            if target_name in dirs:
+                slug = str(item.get("slug") or "").strip().lower()
+                if slug:
+                    return {
+                        "target": f"tukui:{slug}",
+                        "slug": slug,
+                        "name": item.get("name") or slug,
+                        "version": str(item.get("version") or ""),
+                    }
+        return None
 
     def search(
         self,
@@ -291,16 +357,18 @@ class TukuiProvider:
                 "stars": 0,
                 "install_target": target,
                 "flavors": flavors,
+                "version": str(item.get("version") or ""),
+                "last_updated": str(item.get("last_update") or "")[:10],
             })
             if len(results) >= limit:
                 break
         return results
 
-    def get_addon_details(self, slug: str) -> Dict:
+    def get_addon_details(self, slug: str, bypass_cache: bool = False) -> Dict:
         cleaned = str(slug).strip().lower()
         if not re.fullmatch(r"[a-z0-9_-]+", cleaned):
             raise ValueError(f"Invalid Tukui add-on slug: {slug!r}")
-        for item in self.list_addons():
+        for item in self.list_addons(bypass_cache=bypass_cache):
             if str(item.get("slug") or "").strip().lower() == cleaned:
                 return {
                     "slug": cleaned,

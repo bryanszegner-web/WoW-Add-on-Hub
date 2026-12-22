@@ -902,3 +902,437 @@ def test_wowi_tukui_and_broader_github_providers(monkeypatch):
 
 
 
+
+
+def test_etag_304_caching_and_cache_bypass():
+    import sqlite3
+    import urllib.error
+    from email.message import Message
+    from src.github_client import GitHubAPIClient
+
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    gh = GitHubAPIClient(conn)
+
+    calls = []
+
+    class FakeResp:
+        def __init__(self, payload: bytes, etag: str):
+            self._payload = payload
+            self.headers = {
+                "ETag": etag,
+                "X-RateLimit-Limit": "60",
+                "X-RateLimit-Remaining": "59",
+                "X-RateLimit-Reset": "1893456000",
+            }
+
+        def read(self):
+            return self._payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+    state = {"mode": "initial"}
+
+    def fake_urlopen(req, timeout=15):
+        hdrs = {k.lower(): v for k, v in req.header_items()}
+        calls.append(hdrs.get("if-none-match"))
+        if state["mode"] == "initial":
+            return FakeResp(json.dumps([{"tag_name": "v1.0.0"}]).encode("utf-8"), 'W/"etag-1"')
+        if state["mode"] == "not_modified":
+            assert hdrs.get("if-none-match") == 'W/"etag-1"'
+            err_hdrs = Message()
+            err_hdrs["X-RateLimit-Remaining"] = "59"
+            raise urllib.error.HTTPError(req.full_url, 304, "Not Modified", err_hdrs, None)
+        assert hdrs.get("if-none-match") == 'W/"etag-1"'
+        return FakeResp(json.dumps([{"tag_name": "v2.0.0"}]).encode("utf-8"), 'W/"etag-2"')
+
+    url = "https://api.github.com/repos/alice/EtagAddon/releases?per_page=15"
+    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        first = gh.get_json(url, ttl_seconds=0)
+        assert first == [{"tag_name": "v1.0.0"}]
+        state["mode"] = "not_modified"
+        second = gh.get_json(url, ttl_seconds=0)
+        assert second == [{"tag_name": "v1.0.0"}]
+        state["mode"] = "updated"
+        third = gh.get_json(url, ttl_seconds=0)
+        assert third == [{"tag_name": "v2.0.0"}]
+    assert calls == [None, 'W/"etag-1"', 'W/"etag-1"']
+
+
+def test_release_json_flavor_and_prerelease_selection(monkeypatch):
+    import sqlite3
+
+    with tempfile.TemporaryDirectory() as tmp_appdata:
+        monkeypatch.setenv("LOCALAPPDATA", tmp_appdata)
+        monkeypatch.setenv("APPDATA", tmp_appdata)
+        if "main" in sys.modules:
+            del sys.modules["main"]
+        import main  # noqa: E402
+
+        assert main.versions_match("v1.2.3", "1.2.3") is True
+        assert main.versions_match("Plater-v664", "664") is True
+        assert main.versions_match("bundle/v12.21.0+v1.1.15", "bundle/v12.22.0+v1.1.16") is False
+        assert main.versions_match("Unknown", "1.2.3", toc_ver="1.2.3") is True
+        assert main.versions_match("Local Zip", "1.2.3", toc_ver="1.2.0") is False
+
+        conn = sqlite3.connect(":memory:", check_same_thread=False)
+        releases_payload = [
+            {
+                "tag_name": "v3.0.0-retail",
+                "prerelease": False,
+                "draft": False,
+                "published_at": "2026-12-20T00:00:00Z",
+                "assets": [
+                    {
+                        "name": "MyMod-3.0.0-retail.zip",
+                        "size": 100,
+                        "browser_download_url": "https://github.com/alice/MyMod/releases/download/v3.0.0-retail/MyMod-3.0.0-retail.zip",
+                    },
+                    {
+                        "name": "release.json",
+                        "size": 200,
+                        "browser_download_url": "https://github.com/alice/MyMod/releases/download/v3.0.0-retail/release.json",
+                    },
+                ],
+            },
+            {
+                "tag_name": "v2.5.0-forever",
+                "prerelease": False,
+                "draft": False,
+                "published_at": "2026-12-18T00:00:00Z",
+                "assets": [
+                    {
+                        "name": "MyMod-2.5.0-forever.zip",
+                        "size": 120,
+                        "browser_download_url": "https://github.com/alice/MyMod/releases/download/v2.5.0-forever/MyMod-2.5.0-forever.zip",
+                    },
+                    {
+                        "name": "release.json",
+                        "size": 200,
+                        "browser_download_url": "https://github.com/alice/MyMod/releases/download/v2.5.0-forever/release.json",
+                    },
+                ],
+            },
+            {
+                "tag_name": "v4.0.0-beta",
+                "prerelease": True,
+                "draft": False,
+                "published_at": "2026-12-21T00:00:00Z",
+                "assets": [
+                    {
+                        "name": "MyMod-4.0.0-classic.zip",
+                        "size": 150,
+                        "browser_download_url": "https://github.com/alice/MyMod/releases/download/v4.0.0-beta/MyMod-4.0.0-classic.zip",
+                    },
+                    {
+                        "name": "release.json",
+                        "size": 200,
+                        "browser_download_url": "https://github.com/alice/MyMod/releases/download/v4.0.0-beta/release.json",
+                    },
+                ],
+            },
+        ]
+        rj_map = {
+            "https://github.com/alice/MyMod/releases/download/v3.0.0-retail/release.json": json.dumps({
+                "releases": [{
+                    "version": "3.0.0",
+                    "filename": "MyMod-3.0.0-retail.zip",
+                    "nolib": False,
+                    "metadata": [{"flavor": "mainline", "interface": 120107}],
+                }]
+            }),
+            "https://github.com/alice/MyMod/releases/download/v2.5.0-forever/release.json": json.dumps({
+                "releases": [{
+                    "version": "2.5.0",
+                    "filename": "MyMod-2.5.0-forever.zip",
+                    "nolib": False,
+                    "metadata": [{"flavor": "forever", "interface": 16001}],
+                }]
+            }),
+            "https://github.com/alice/MyMod/releases/download/v4.0.0-beta/release.json": json.dumps({
+                "releases": [{
+                    "version": "4.0.0-beta",
+                    "filename": "MyMod-4.0.0-classic.zip",
+                    "nolib": False,
+                    "metadata": [{"flavor": "classic", "interface": 11509}],
+                }]
+            }),
+        }
+
+        updater = main.GitHubAddonUpdater(
+            conn,
+            http_get_json=lambda u, ttl=900: releases_payload,
+            http_get_text=lambda u, ttl=86400: rj_map[u],
+        )
+
+        rel_retail = updater.get_latest_release("alice/MyMod", flavor="retail", bypass_cache=True)
+        assert rel_retail["version"] == "3.0.0"
+        assert rel_retail["asset_name"] == "MyMod-3.0.0-retail.zip"
+
+        rel_forever = updater.get_latest_release("alice/MyMod", flavor="forever", bypass_cache=True)
+        assert rel_forever["version"] == "2.5.0"
+        assert rel_forever["asset_name"] == "MyMod-2.5.0-forever.zip"
+
+        rel_classic = updater.get_latest_release("alice/MyMod", flavor="classic", bypass_cache=True)
+        assert rel_classic["version"] == "4.0.0-beta"
+        assert rel_classic["prerelease"] is True
+
+        # Same-flavor newer beta vs older stable release
+        same_flavor_releases = [
+            {
+                "tag_name": "v4.0.0-beta",
+                "prerelease": True,
+                "draft": False,
+                "published_at": "2026-12-21T00:00:00Z",
+                "assets": [{
+                    "name": "CellMod-4.0.0-beta.zip",
+                    "size": 150,
+                    "browser_download_url": "https://github.com/alice/CellMod/releases/download/v4.0.0-beta/CellMod-4.0.0-beta.zip",
+                }],
+            },
+            {
+                "tag_name": "v3.0.0",
+                "prerelease": False,
+                "draft": False,
+                "published_at": "2026-01-15T00:00:00Z",
+                "assets": [{
+                    "name": "CellMod-3.0.0.zip",
+                    "size": 140,
+                    "browser_download_url": "https://github.com/alice/CellMod/releases/download/v3.0.0/CellMod-3.0.0.zip",
+                }],
+            },
+        ]
+        pre_updater = main.GitHubAddonUpdater(
+            conn,
+            http_get_json=lambda u, ttl=900: same_flavor_releases,
+        )
+        assert pre_updater.get_latest_release("alice/CellMod", flavor="classic", include_prereleases=False)["version"] == "v3.0.0"
+        pre_hit = pre_updater.get_latest_release("alice/CellMod", flavor="classic", include_prereleases=True)
+        assert pre_hit["version"] == "v4.0.0-beta"
+        assert pre_hit["prerelease"] is True
+
+        # Persisting include_prereleases must NOT clear an existing github_token
+        with patch.object(main.catalog_provider, "sync_from_csv_url", return_value=0), patch.object(
+            main.wowi_provider, "sync_catalog", return_value=0
+        ):
+            with TestClient(main.app) as client:
+                with patch.object(main.github_client, "get_json", return_value={}):
+                    r1 = client.post("/api/settings", json={"github_token": "ghp_keep_me"})
+                    assert r1.status_code == 200
+                    assert r1.json()["rate_limit"]["has_token"] is True
+                r2 = client.post("/api/settings", json={"include_prereleases": True})
+                assert r2.status_code == 200
+                assert r2.json()["include_prereleases"] is True
+                assert r2.json()["rate_limit"]["has_token"] is True
+                r3 = client.get("/api/settings")
+                assert r3.status_code == 200
+                assert r3.json()["include_prereleases"] is True
+                assert r3.json()["rate_limit"]["has_token"] is True
+
+
+def test_update_errors_path_norm_auto_match_stale_wowi_and_batch_caution(monkeypatch):
+    import sqlite3
+    from src.github_client import GitHubRateLimitError
+    from src.providers import TukuiProvider, WoWInterfaceProvider
+    from src.screener import ScreeningReport
+
+    # 1. Stale WoWInterface deprioritization & catalog deduplication
+    wowi_conn = sqlite3.connect(":memory:", check_same_thread=False)
+    wowi_data = json.dumps([
+        {
+            "id": 1001,
+            "title": "CoolBag Old",
+            "author": "OldDev",
+            "version": "8.0.1",
+            "lastUpdate": 1553212800000,  # 2019-03-22
+            "addonStatus": "Live",
+            "downloads": 5000000,
+            "favorites": 500,
+            "gameVersions": ["11.0.2"],
+            "addons": [{"path": "CoolBagOld"}],
+        },
+        {
+            "id": 1002,
+            "title": "CoolBag Fresh",
+            "author": "NewDev",
+            "version": "12.1.0",
+            "lastUpdate": int((__import__("time").time() - 86400 * 10) * 1000),
+            "addonStatus": "Live",
+            "downloads": 5000,
+            "favorites": 50,
+            "gameVersions": ["12.1.5"],
+            "addons": [{"path": "CoolBagFresh"}],
+        },
+    ])
+    wowi = WoWInterfaceProvider(wowi_conn, http_get_text=lambda u, ttl=0: wowi_data)
+    assert wowi.sync_catalog(force=True) == 2
+    hits = wowi.search("CoolBag", flavor="retail", strict=True)
+    assert [h["install_target"] for h in hits] == ["wowi:1002", "wowi:1001"]
+
+    with tempfile.TemporaryDirectory() as tmp_appdata, tempfile.TemporaryDirectory() as wow_tmp:
+        monkeypatch.setenv("LOCALAPPDATA", tmp_appdata)
+        monkeypatch.setenv("APPDATA", tmp_appdata)
+        if "main" in sys.modules:
+            del sys.modules["main"]
+        import main  # noqa: E402
+
+        addons_dir = Path(wow_tmp) / "_forever_" / "Interface" / "AddOns"
+        addons_dir.mkdir(parents=True)
+        # Installed untracked add-ons for auto-match
+        (addons_dir / "CurseTracked").mkdir()
+        (addons_dir / "CurseTracked" / "CurseTracked_Forever.toc").write_text(
+            "## Title: Curse Tracked\n## Version: 1.0.0\n## X-Curse-Project-ID: 334372\n",
+            encoding="utf-8",
+        )
+        (addons_dir / "ElvUI").mkdir()
+        (addons_dir / "ElvUI" / "ElvUI_Forever.toc").write_text(
+            "## Title: ElvUI\n## Version: 15.0\n",
+            encoding="utf-8",
+        )
+        # Tracked add-on stored with trailing slash / different casing
+        (addons_dir / "BrokenRepo").mkdir()
+        (addons_dir / "BrokenRepo" / "BrokenRepo_Forever.toc").write_text(
+            "## Title: Broken Repo\n## Version: 1.0.0\n",
+            encoding="utf-8",
+        )
+        # Caution update add-on
+        (addons_dir / "CautionMod").mkdir()
+        (addons_dir / "CautionMod" / "CautionMod_Forever.toc").write_text(
+            "## Title: Caution Mod\n## Version: 1.0.0\n",
+            encoding="utf-8",
+        )
+
+        # Seed catalog with Questie curse_id=334372 & wowi_id=1002 for dedup
+        with main.db_conn:
+            main.db_conn.execute(
+                "INSERT INTO addons_fts (provider_id, name, author, summary, flavors, last_updated, curse_id, wago_id, wowi_id, has_release_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("Questie/Questie", "Questie", "Questie", "Quest helper", "forever,classic", "2026-12-20", "334372", "qv634BKb", "1002", "1"),
+            )
+            main.db_conn.execute(
+                "INSERT INTO installed_registry (addons_path, folder_name, repo, installed_version) VALUES (?, ?, ?, ?)",
+                (str(addons_dir) + "\\", "BrokenRepo", "alice/BrokenRepo", "1.0.0"),
+            )
+            main.db_conn.execute(
+                "INSERT INTO installed_registry (addons_path, folder_name, repo, installed_version) VALUES (?, ?, ?, ?)",
+                (str(addons_dir), "GhostDeleted", "alice/GhostDeleted", "1.0.0"),
+            )
+            main.db_conn.execute(
+                "INSERT INTO installed_registry (addons_path, folder_name, repo, installed_version) VALUES (?, ?, ?, ?)",
+                (str(addons_dir), "CautionMod", "bob/CautionMod", "1.0.0"),
+            )
+
+        tukui_payload = json.dumps([{
+            "slug": "elvui",
+            "name": "ElvUI",
+            "author": "Elv",
+            "version": "16.04",
+            "url": "https://api.tukui.org/v1/download/elvui/abc",
+            "patch": ["1.60.1"],
+            "directories": ["ElvUI"],
+        }])
+        main.tukui_provider._http_get_text = lambda u, ttl=0: tukui_payload
+
+        # Deduplication removes stale wowi:1002 when catalog has fresher GitHub entry with same wowi_id
+        eng = main.AddonDirectoryEngine()
+        eng.register_provider(main.catalog_provider)
+        eng.register_provider(wowi)
+        dedup_results = eng.search_all("Questie", flavor="forever", strict=False)
+        assert any(r.install_target == "Questie/Questie" for r in dedup_results)
+        assert not any(r.install_target == "wowi:1002" for r in dedup_results)
+
+        with patch.object(main.catalog_provider, "sync_from_csv_url", return_value=0), patch.object(
+            main.wowi_provider, "sync_catalog", return_value=0
+        ):
+            with TestClient(main.app) as client:
+                # Auto-match finds CurseTracked via catalog X-Curse-Project-ID and ElvUI via Tukui directory
+                am = client.post("/api/auto-match", json={"addons_path": str(addons_dir), "flavor": "forever"})
+                assert am.status_code == 200
+                matched_map = {m["folder_name"]: m["repo"] for m in am.json()["matched"]}
+                assert matched_map["CurseTracked"] == "Questie/Questie"
+                assert matched_map["ElvUI"] == "tukui:elvui"
+
+                # Check updates surfaces rate limit / error rather than silently returning 0 updates
+                def fake_latest(repo, flavor="retail", bypass_cache=False, include_prereleases=None):
+                    assert bypass_cache is True
+                    if repo == "alice/BrokenRepo":
+                        raise GitHubRateLimitError("GitHub API rate limit exceeded")
+                    if repo == "bob/CautionMod":
+                        return {
+                            "repo": repo,
+                            "provider": "github",
+                            "version": "2.0.0",
+                            "asset_name": "CautionMod-2.0.0.zip",
+                            "asset_size": 100,
+                            "download_url": "https://github.com/bob/CautionMod/releases/download/2.0.0/CautionMod-2.0.0.zip",
+                            "published_at": "2026-12-21T00:00:00Z",
+                            "prerelease": False,
+                        }
+                    if repo == "Questie/Questie":
+                        return {
+                            "repo": repo,
+                            "provider": "github",
+                            "version": "1.0.0",
+                            "asset_name": "Questie.zip",
+                            "asset_size": 100,
+                            "download_url": "https://github.com/Questie/Questie/releases/download/1.0.0/Questie.zip",
+                        }
+                    return {
+                        "repo": repo,
+                        "provider": "tukui",
+                        "version": "15.0",
+                        "asset_name": "elvui-15.0.zip",
+                        "asset_size": 0,
+                        "download_url": "https://api.tukui.org/v1/download/elvui/abc",
+                    }
+
+                with patch.object(main.updater_service, "get_latest_release", side_effect=fake_latest):
+                    chk = client.get(
+                        "/api/check-updates",
+                        params={"addons_path": str(addons_dir), "flavor": "forever", "refresh": "true"},
+                    )
+                    assert chk.status_code == 200
+                    body = chk.json()
+                    assert body["rate_limited"] is True
+                    assert body["checked_count"] == 4  # GhostDeleted ignored, BrokenRepo matched despite trailing slash
+                    assert len(body["errors"]) == 1
+                    assert body["errors"][0]["repo"] == "alice/BrokenRepo"
+                    assert [u["repo"] for u in body["updates"]] == ["bob/CautionMod"]
+
+                    # Batch update with allow_caution=False returns needs_confirmation
+                    caution_report = ScreeningReport(
+                        repo="bob/CautionMod",
+                        stage="archive",
+                        verdict="CAUTION",
+                        passed=True,
+                        requires_confirmation=True,
+                        summary="Review warnings",
+                    )
+
+                    def fake_install(repo, addons_path, flavor, force=False, bypass_cache=False, include_prereleases=None):
+                        if not force:
+                            raise main.ScreeningConfirmationRequired(caution_report)
+                        return {"repo": repo, "version": "2.0.0", "installed_folders": ["CautionMod"]}
+
+                    with patch.object(main.updater_service, "install_repo", side_effect=fake_install):
+                        upd1 = client.post("/api/update-all", json={
+                            "addons_path": str(addons_dir),
+                            "flavor": "forever",
+                            "allow_caution": False,
+                        })
+                        assert upd1.status_code == 200
+                        assert upd1.json()["updated_count"] == 0
+                        assert len(upd1.json()["needs_confirmation"]) == 1
+                        assert upd1.json()["needs_confirmation"][0]["repo"] == "bob/CautionMod"
+
+                        upd2 = client.post("/api/update-all", json={
+                            "addons_path": str(addons_dir),
+                            "flavor": "forever",
+                            "allow_caution": True,
+                            "repos": ["bob/CautionMod"],
+                        })
+                        assert upd2.status_code == 200
+                        assert upd2.json()["updated_count"] == 1
+                        assert upd2.json()["needs_confirmation"] == []

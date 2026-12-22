@@ -2,6 +2,7 @@ import base64
 import concurrent.futures
 import csv
 import ctypes
+import datetime as dt
 import hashlib
 import inspect
 import io
@@ -24,7 +25,7 @@ from abc import ABC, abstractmethod
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import uvicorn
 import webview
@@ -36,7 +37,12 @@ from src.app_updater import AppSelfUpdater
 from src.github_client import GitHubAPIClient, GitHubRateLimitError
 from src.preview import AddonPreviewService, normalize_repo_input
 from src.providers import TukuiProvider, WoWInterfaceProvider
-from src.screener import AddonSecurityScreener, ScreeningReport, validate_repo_slug
+from src.screener import (
+    AddonSecurityScreener,
+    ScreeningReport,
+    is_trusted_download_url,
+    validate_repo_slug,
+)
 from src.version import APP_REPO, APP_VERSION
 
 
@@ -177,6 +183,119 @@ def normalize_version(version_str: str) -> str:
     return version_str.strip().lstrip("vV")
 
 
+def normalize_addons_path(addons_path: str) -> str:
+    cleaned = (addons_path or "").strip()
+    if not cleaned:
+        return ""
+    norm = os.path.normpath(cleaned)
+    if len(norm) > 3 or not (len(norm) == 3 and norm[1:3] == ":\\"):
+        norm = norm.rstrip("/\\") or norm
+    if platform.system() == "Windows":
+        norm = os.path.normcase(norm)
+    return norm
+
+
+def matching_addons_paths(addons_path: str) -> List[str]:
+    raw = addons_path or ""
+    stripped = raw.strip()
+    no_trail = stripped.rstrip("/\\")
+    norm = normalize_addons_path(raw)
+    candidates = [
+        raw,
+        stripped,
+        no_trail,
+        no_trail + "\\",
+        no_trail + "/",
+        norm,
+        norm + "\\",
+        norm + "/",
+    ]
+    seen = set()
+    result = []
+    for c in candidates:
+        if c and c not in seen:
+            seen.add(c)
+            result.append(c)
+    return result or [raw]
+
+
+def fetch_registry_rows_for_path(conn: sqlite3.Connection, addons_path: str) -> List[Tuple[str, str, str]]:
+    """Return (folder_name, repo, installed_version) rows matching addons_path regardless of casing/slashes."""
+    target = normalize_addons_path(addons_path)
+    rows = conn.execute(
+        "SELECT addons_path, folder_name, repo, installed_version FROM installed_registry"
+    ).fetchall()
+    return [(r[1], r[2], r[3]) for r in rows if normalize_addons_path(r[0]) == target]
+
+
+def delete_registry_rows_for_path(
+    conn: sqlite3.Connection,
+    addons_path: str,
+    folder_names: Optional[List[str]] = None,
+) -> None:
+    target = normalize_addons_path(addons_path)
+    rows = conn.execute("SELECT addons_path, folder_name FROM installed_registry").fetchall()
+    allowed_folders = set(folder_names) if folder_names is not None else None
+    to_delete = [
+        (r[0], r[1])
+        for r in rows
+        if normalize_addons_path(r[0]) == target and (allowed_folders is None or r[1] in allowed_folders)
+    ]
+    if to_delete:
+        conn.executemany(
+            "DELETE FROM installed_registry WHERE addons_path = ? AND folder_name = ?",
+            to_delete,
+        )
+
+
+def _extract_comparable_version(version_str: str) -> str:
+    cleaned = normalize_version(version_str).lower()
+    if not cleaned:
+        return ""
+    if cleaned.endswith("-release"):
+        cleaned = cleaned[:-8].strip()
+    m = re.match(r"^[a-z][a-z0-9_]*-v?(\d+(?:[._-][0-9a-z]+)*)$", cleaned)
+    if m:
+        cleaned = m.group(1)
+    return cleaned.lstrip("v")
+
+
+def versions_match(
+    installed_ver: Optional[str],
+    latest_ver: Optional[str],
+    toc_ver: Optional[str] = None,
+) -> bool:
+    latest_raw = (latest_ver or "").strip()
+    if not latest_raw:
+        return False
+
+    sentinels = {"", "unknown", "local zip", "manual", "0.0.0"}
+    candidate = (installed_ver or "").strip()
+    if candidate.lower() in sentinels:
+        candidate = (toc_ver or "").strip()
+    if candidate.lower() in sentinels:
+        return False
+
+    norm_inst = normalize_version(candidate).lower()
+    norm_latest = normalize_version(latest_raw).lower()
+    if norm_inst == norm_latest:
+        return True
+
+    cmp_inst = _extract_comparable_version(candidate)
+    cmp_latest = _extract_comparable_version(latest_raw)
+    if cmp_inst and cmp_latest and cmp_inst == cmp_latest:
+        return True
+
+    return False
+
+
+FLAVOR_POSITIVE_HINTS = {
+    "retail": ("retail", "mainline"),
+    "classic": ("classic", "cata", "mists", "wrath", "bcc", "tbc"),
+    "forever": ("forever", "vanilla"),
+}
+
+
 def resolve_toc_file(addon_dir: Path, flavor: str = "retail") -> Optional[Path]:
     folder_name = addon_dir.name
     for suffix in FLAVOR_SUFFIXES.get(flavor, [".toc"]):
@@ -234,6 +353,9 @@ class AddonListing:
     stars: int
     install_target: str
     flavors: List[str] = field(default_factory=list)
+    version: str = ""
+    last_updated: str = ""
+    wowi_id: str = ""
 
 
 class AddonSearchProvider(ABC):
@@ -272,16 +394,59 @@ class LocalCatalogProvider(AddonSearchProvider):
             flavors_str = ",".join(
                 sorted({f.strip().lower() for f in (row.get("flavors") or "").split(",") if f.strip()})
             )
-            rows.append((repo, name, author, row.get("description") or "Community catalog add-on", flavors_str))
+            last_updated = (row.get("last_updated") or "").strip()[:10]
+            curse_id = (row.get("curse_id") or "").strip()
+            wago_id = (row.get("wago_id") or "").strip()
+            wowi_id = (row.get("wowi_id") or "").strip()
+            has_release_json = "1" if str(row.get("has_release_json") or "").strip().lower() in ("true", "1") else "0"
+            rows.append((
+                repo,
+                name,
+                author,
+                row.get("description") or "Community catalog add-on",
+                flavors_str,
+                last_updated,
+                curse_id,
+                wago_id,
+                wowi_id,
+                has_release_json,
+            ))
 
         if rows:
             with self.conn:
                 self.conn.execute("DELETE FROM addons_fts")
                 self.conn.executemany(
-                    "INSERT INTO addons_fts (provider_id, name, author, summary, flavors) VALUES (?, ?, ?, ?, ?)",
+                    """
+                    INSERT INTO addons_fts (
+                        provider_id, name, author, summary, flavors, last_updated, curse_id, wago_id, wowi_id, has_release_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
                     rows,
                 )
         return len(rows)
+
+    def find_by_external_ids(
+        self,
+        curse_id: str = "",
+        wago_id: str = "",
+        wowi_id: str = "",
+    ) -> Optional[Dict]:
+        checks = [
+            ("curse_id", (curse_id or "").strip()),
+            ("wago_id", (wago_id or "").strip()),
+            ("wowi_id", (wowi_id or "").strip()),
+        ]
+        for col, val in checks:
+            if not val:
+                continue
+            rows = self.conn.execute(
+                f"SELECT provider_id, last_updated FROM addons_fts WHERE {col} = ?",
+                (val,),
+            ).fetchall()
+            if rows:
+                rows.sort(key=lambda r: (r[1] or ""), reverse=True)
+                return {"repo": rows[0][0], "last_updated": rows[0][1] or ""}
+        return None
 
     def search(self, query: str, flavor: str = "retail", limit: int = 15, strict: bool = True) -> List[AddonListing]:
         tokens = re.findall(r"[A-Za-z0-9_]+", query)
@@ -289,16 +454,22 @@ class LocalCatalogProvider(AddonSearchProvider):
             return []
         fts_query = " ".join(f'"{tok}"*' for tok in tokens)
         allowed_tags = FLAVOR_CATALOG_TAGS.get(flavor) if strict else None
-        fetch_limit = max(limit * 15, 250) if allowed_tags else limit
+        fetch_limit = max(limit * 15, 250) if allowed_tags else max(limit * 5, 75)
         cursor = self.conn.execute(
-            "SELECT provider_id, name, author, summary, flavors FROM addons_fts WHERE addons_fts MATCH ? LIMIT ?",
+            "SELECT provider_id, name, author, summary, flavors, last_updated, wowi_id FROM addons_fts WHERE addons_fts MATCH ? LIMIT ?",
             (fts_query, fetch_limit),
         )
-        results: List[AddonListing] = []
+        matched = []
         for r in cursor.fetchall():
             row_flavors = [f.strip().lower() for f in (r[4] or "").split(",") if f.strip()]
             if allowed_tags and not (set(row_flavors) & allowed_tags):
                 continue
+            matched.append((r, row_flavors))
+
+        matched.sort(key=lambda item: (item[0][5] or ""), reverse=True)
+
+        results: List[AddonListing] = []
+        for r, row_flavors in matched[:limit]:
             results.append(
                 AddonListing(
                     provider=self.provider_name,
@@ -309,10 +480,10 @@ class LocalCatalogProvider(AddonSearchProvider):
                     stars=0,
                     install_target=r[0],
                     flavors=row_flavors,
+                    last_updated=r[5] or "",
+                    wowi_id=r[6] or "",
                 )
             )
-            if len(results) >= limit:
-                break
         return results
 
 
@@ -392,6 +563,7 @@ class GitHubSearchProvider(AddonSearchProvider):
                         stars=item.get("stargazers_count", 0),
                         install_target=full_name,
                         flavors=inferred,
+                        last_updated=(item.get("pushed_at") or item.get("updated_at") or "")[:10],
                     )
                 )
                 if len(results) >= limit:
@@ -416,11 +588,20 @@ class AddonDirectoryEngine:
     ) -> List[AddonListing]:
         results: List[AddonListing] = []
         seen = set()
+        catalog_wowi_dates: Dict[str, str] = {}
         self.last_warning = None
         for provider in self.providers:
             try:
                 for raw_hit in provider.search(query=query, flavor=flavor, limit=limit_per_provider, strict=strict):
                     hit = AddonListing(**raw_hit) if isinstance(raw_hit, dict) else raw_hit
+                    if hit.provider == "catalog" and hit.wowi_id:
+                        existing_date = catalog_wowi_dates.get(hit.wowi_id, "")
+                        if (hit.last_updated or "") >= existing_date:
+                            catalog_wowi_dates[hit.wowi_id] = hit.last_updated or ""
+                    if hit.provider == "wowi" and hit.wowi_id in catalog_wowi_dates:
+                        cat_date = catalog_wowi_dates[hit.wowi_id]
+                        if cat_date and cat_date >= (hit.last_updated or ""):
+                            continue
                     key = hit.install_target.lower()
                     if key not in seen:
                         seen.add(key)
@@ -450,8 +631,10 @@ class GitHubAddonUpdater:
         conn: sqlite3.Connection,
         token: Optional[str] = None,
         http_get_json=None,
+        http_get_text=None,
         wowi_provider: Optional[WoWInterfaceProvider] = None,
         tukui_provider: Optional[TukuiProvider] = None,
+        include_prereleases: bool = False,
     ):
         self.conn = conn
         self.headers = {
@@ -461,16 +644,36 @@ class GitHubAddonUpdater:
         if token:
             self.headers["Authorization"] = f"Bearer {token}"
         self._custom_get_json = http_get_json
+        self._custom_get_text = http_get_text
+        self._custom_get_json_accepts_ttl = False
+        if http_get_json is not None:
+            try:
+                params = list(inspect.signature(http_get_json).parameters.values())
+                self._custom_get_json_accepts_ttl = (
+                    len(params) >= 2 or any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+                )
+            except (TypeError, ValueError):
+                self._custom_get_json_accepts_ttl = False
         self.wowi_provider = wowi_provider
         self.tukui_provider = tukui_provider
+        self.include_prereleases = bool(include_prereleases)
         self.screener = AddonSecurityScreener(headers=self.headers, http_get_json=self._get_json)
 
-    def _get_json(self, url: str) -> Dict:
+    def _get_json(self, url: str, ttl_seconds: int = 900):
         if self._custom_get_json is not None:
+            if self._custom_get_json_accepts_ttl:
+                return self._custom_get_json(url, ttl_seconds)
             return self._custom_get_json(url)
         req = urllib.request.Request(url, headers=self.headers)
         with urllib.request.urlopen(req, timeout=15) as resp:
             return json.loads(resp.read().decode("utf-8"))
+
+    def _get_text_non_api(self, url: str, ttl_seconds: int = 86400) -> str:
+        if self._custom_get_text is not None:
+            return self._custom_get_text(url, ttl_seconds)
+        req = urllib.request.Request(url, headers={"User-Agent": self.headers["User-Agent"]})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.read().decode("utf-8", errors="replace")
 
     def _select_asset(self, assets: List[Dict], flavor: str) -> Optional[Dict]:
         zips = [
@@ -486,13 +689,98 @@ class GitHubAddonUpdater:
                 return asset
         return zips[0]
 
-    def get_latest_release(self, repo: str, flavor: str = "retail") -> Dict:
+    def _inspect_release_for_flavor(
+        self,
+        release: Dict,
+        flavor: str,
+    ) -> Tuple[Optional[Dict], bool, Optional[str]]:
+        assets = release.get("assets") or []
+        allowed_tags = FLAVOR_CATALOG_TAGS.get(flavor, set())
+
+        # Check BigWigs Packager release.json asset when present
+        rj_asset = next(
+            (a for a in assets if str(a.get("name") or "").lower() == "release.json"),
+            None,
+        )
+        if rj_asset and rj_asset.get("browser_download_url"):
+            rj_url = rj_asset["browser_download_url"]
+            if is_trusted_download_url(rj_url, provider="github"):
+                try:
+                    rj_data = json.loads(self._get_text_non_api(rj_url, ttl_seconds=86400))
+                    rj_releases = rj_data.get("releases") if isinstance(rj_data, dict) else None
+                    if isinstance(rj_releases, list) and rj_releases:
+                        asset_by_name = {
+                            str(a.get("name") or "").lower(): a
+                            for a in assets
+                            if a.get("browser_download_url")
+                        }
+                        saw_explicit_flavors = False
+                        matched_entries = []
+                        for entry in rj_releases:
+                            if not isinstance(entry, dict):
+                                continue
+                            meta_list = entry.get("metadata") or []
+                            entry_flavors = {
+                                str(m.get("flavor") or "").strip().lower()
+                                for m in meta_list
+                                if isinstance(m, dict) and m.get("flavor")
+                            }
+                            if entry_flavors:
+                                saw_explicit_flavors = True
+                            if allowed_tags and (entry_flavors & allowed_tags):
+                                fname = str(entry.get("filename") or "").lower()
+                                if fname in asset_by_name:
+                                    matched_entries.append((entry, asset_by_name[fname]))
+                        if matched_entries:
+                            matched_entries.sort(key=lambda pair: 1 if pair[0].get("nolib") else 0)
+                            best_entry, best_asset = matched_entries[0]
+                            override_ver = str(best_entry.get("version") or release.get("tag_name") or "").strip()
+                            return best_asset, True, (override_ver or None)
+                        if saw_explicit_flavors and allowed_tags:
+                            return None, False, None
+                except Exception:
+                    pass
+
+        zips = [
+            a for a in assets
+            if str(a.get("name") or "").lower().endswith(".zip")
+            and "nolib" not in str(a.get("name") or "").lower()
+        ]
+        if not zips:
+            return None, False, None
+
+        excludes = FLAVOR_ASSET_EXCLUDES.get(flavor, ())
+        positives = FLAVOR_POSITIVE_HINTS.get(flavor, ())
+        tag_text = f"{release.get('tag_name') or ''} {release.get('name') or ''}".lower()
+
+        for asset in zips:
+            aname = str(asset.get("name") or "").lower()
+            if any(tag in aname for tag in positives) and not any(tag in aname for tag in excludes):
+                return asset, True, None
+
+        for asset in zips:
+            aname = str(asset.get("name") or "").lower()
+            if not any(tag in aname for tag in excludes):
+                if any(tag in tag_text for tag in excludes) and not any(tag in tag_text for tag in positives):
+                    return asset, False, None
+                return asset, True, None
+
+        return zips[0], False, None
+
+    def get_latest_release(
+        self,
+        repo: str,
+        flavor: str = "retail",
+        bypass_cache: bool = False,
+        include_prereleases: Optional[bool] = None,
+    ) -> Dict:
+        allow_pre = self.include_prereleases if include_prereleases is None else bool(include_prereleases)
         repo = normalize_repo_input(repo)
         if repo.startswith("wowi:"):
             if not self.wowi_provider:
                 raise ValueError("WoWInterface provider is not configured.")
             addon_id = repo.split(":", 1)[1]
-            details = self.wowi_provider.get_file_details(addon_id)
+            details = self.wowi_provider.get_file_details(addon_id, bypass_cache=bypass_cache)
             return {
                 "repo": repo,
                 "provider": "wowi",
@@ -501,13 +789,14 @@ class GitHubAddonUpdater:
                 "asset_size": 0,
                 "download_url": details["download_url"],
                 "checksum": details.get("checksum") or "",
+                "last_updated": details.get("last_updated") or "",
                 "details": details,
             }
         if repo.startswith("tukui:"):
             if not self.tukui_provider:
                 raise ValueError("Tukui provider is not configured.")
             slug = repo.split(":", 1)[1]
-            details = self.tukui_provider.get_addon_details(slug)
+            details = self.tukui_provider.get_addon_details(slug, bypass_cache=bypass_cache)
             return {
                 "repo": repo,
                 "provider": "tukui",
@@ -518,22 +807,100 @@ class GitHubAddonUpdater:
                 "details": details,
             }
 
-        url = f"https://api.github.com/repos/{repo}/releases/latest"
-        release = self._get_json(url)
-        asset = self._select_asset(release.get("assets", []), flavor)
-        if not asset:
+        ttl = 0 if bypass_cache else 900
+        releases_url = f"https://api.github.com/repos/{repo}/releases?per_page=15"
+        latest_url = f"https://api.github.com/repos/{repo}/releases/latest"
+
+        releases: List[Dict] = []
+        used_latest_fallback = False
+        try:
+            raw_list = self._get_json(releases_url, ttl_seconds=ttl)
+            if isinstance(raw_list, list):
+                releases = [r for r in raw_list if isinstance(r, dict) and not r.get("draft")]
+            elif isinstance(raw_list, dict):
+                releases = [raw_list] if not raw_list.get("draft") else []
+            else:
+                raise ValueError("Unexpected releases payload")
+        except GitHubRateLimitError:
+            raise
+        except (urllib.error.HTTPError, ValueError):
+            used_latest_fallback = True
+            latest_obj = self._get_json(latest_url, ttl_seconds=ttl)
+            if isinstance(latest_obj, dict) and not latest_obj.get("draft"):
+                releases = [latest_obj]
+
+        def _pick_best(candidate_releases: List[Dict]):
+            if allow_pre:
+                best_any = None
+                for rel in candidate_releases:
+                    asset, matched, override_ver = self._inspect_release_for_flavor(rel, flavor)
+                    if not asset:
+                        continue
+                    entry = (rel, asset, override_ver)
+                    if matched:
+                        return entry
+                    if best_any is None:
+                        best_any = entry
+                return best_any
+
+            best_stable_match = None
+            best_pre_match = None
+            best_stable_any = None
+            best_pre_any = None
+            for rel in candidate_releases:
+                asset, matched, override_ver = self._inspect_release_for_flavor(rel, flavor)
+                if not asset:
+                    continue
+                is_pre = bool(rel.get("prerelease"))
+                entry = (rel, asset, override_ver)
+                if not is_pre and matched and best_stable_match is None:
+                    best_stable_match = entry
+                    break
+                if is_pre and matched and best_pre_match is None:
+                    best_pre_match = entry
+                if not is_pre and best_stable_any is None:
+                    best_stable_any = entry
+                if is_pre and best_pre_any is None:
+                    best_pre_any = entry
+            return best_stable_match or best_pre_match or best_stable_any or best_pre_any
+
+        chosen = _pick_best(releases)
+        if chosen is None and not used_latest_fallback:
+            try:
+                latest_obj = self._get_json(latest_url, ttl_seconds=ttl)
+                if isinstance(latest_obj, dict) and not latest_obj.get("draft"):
+                    chosen = _pick_best([latest_obj])
+            except GitHubRateLimitError:
+                raise
+            except (urllib.error.HTTPError, ValueError):
+                pass
+
+        if chosen is None:
             raise ValueError(f"No packaged .zip release asset found for {repo}")
+
+        rel, asset, override_ver = chosen
         return {
             "repo": repo,
             "provider": "github",
-            "version": release.get("tag_name", "0.0.0"),
+            "version": override_ver or rel.get("tag_name", "0.0.0"),
             "asset_name": asset["name"],
             "asset_size": asset.get("size", 0),
             "download_url": asset["browser_download_url"],
+            "published_at": rel.get("published_at") or "",
+            "prerelease": bool(rel.get("prerelease")),
         }
 
-    def screen_repo(self, repo: str, flavor: str = "retail") -> ScreeningReport:
-        release = self.get_latest_release(repo, flavor=flavor)
+    def screen_repo(
+        self,
+        repo: str,
+        flavor: str = "retail",
+        include_prereleases: Optional[bool] = None,
+    ) -> ScreeningReport:
+        release = self.get_latest_release(
+            repo,
+            flavor=flavor,
+            include_prereleases=include_prereleases,
+        )
         provider = release.get("provider", "github")
         if provider == "wowi":
             return self.screener.screen_wowi_addon(release["repo"], release["details"])
@@ -543,38 +910,214 @@ class GitHubAddonUpdater:
         report.trust_signals["latest_version"] = release["version"]
         return report
 
-    def check_all_updates(self, addons_path: str, flavor: str = "retail") -> List[Dict]:
-        cursor = self.conn.execute(
-            "SELECT DISTINCT repo, installed_version FROM installed_registry WHERE addons_path = ?",
-            (addons_path,),
-        )
-        tracked_repos = cursor.fetchall()
-        if not tracked_repos:
-            return []
+    def check_all_updates_detailed(
+        self,
+        addons_path: str,
+        flavor: str = "retail",
+        bypass_cache: bool = True,
+        catalog_provider: Optional[LocalCatalogProvider] = None,
+        include_prereleases: Optional[bool] = None,
+    ) -> Dict:
+        scanned = scan_addons_folder(addons_path, flavor=flavor)
+        disk_by_folder = {a["folder_name"]: a for a in scanned}
 
-        updates_available: List[Dict] = []
+        registry_rows = fetch_registry_rows_for_path(self.conn, addons_path)
 
-        def check_single(repo_row):
-            repo, installed_ver = repo_row
+        tracked_folders = set()
+        active_by_repo: Dict[str, Dict] = {}
+        for folder_name, repo, installed_ver in registry_rows:
+            if folder_name not in disk_by_folder:
+                continue
+            tracked_folders.add(folder_name)
+            disk_ver = disk_by_folder[folder_name].get("version") or ""
+            entry = active_by_repo.get(repo)
+            if entry is None:
+                active_by_repo[repo] = {
+                    "repo": repo,
+                    "installed_version": installed_ver or "",
+                    "toc_version": disk_ver,
+                    "folders": [folder_name],
+                }
+            else:
+                entry["folders"].append(folder_name)
+                if not entry["installed_version"] and installed_ver:
+                    entry["installed_version"] = installed_ver
+                if not entry["toc_version"] and disk_ver:
+                    entry["toc_version"] = disk_ver
+
+        untracked_folders = [
+            a["folder_name"] for a in scanned if a["folder_name"] not in tracked_folders
+        ]
+
+        active_repos = list(active_by_repo.values())
+        if not active_repos:
+            return {
+                "count": 0,
+                "updates": [],
+                "checked_count": 0,
+                "untracked_count": len(untracked_folders),
+                "untracked_folders": untracked_folders,
+                "errors": [],
+                "rate_limited": False,
+                "source_suggestions": [],
+            }
+
+        updates: List[Dict] = []
+        errors: List[Dict] = []
+        source_suggestions: List[Dict] = []
+
+        def check_single(item: Dict):
+            repo = item["repo"]
+            installed_ver = item["installed_version"]
+            toc_ver = item["toc_version"]
             try:
-                latest = self.get_latest_release(repo, flavor=flavor)
-                if normalize_version(latest["version"]) != normalize_version(installed_ver or ""):
+                latest = self.get_latest_release(
+                    repo,
+                    flavor=flavor,
+                    bypass_cache=bypass_cache,
+                    include_prereleases=include_prereleases,
+                )
+                suggestion = None
+                if repo.startswith("wowi:") and catalog_provider is not None:
+                    wowi_id = repo.split(":", 1)[1]
+                    gh_match = catalog_provider.find_by_external_ids(wowi_id=wowi_id)
+                    wowi_date = latest.get("last_updated") or ""
+                    if gh_match and gh_match.get("last_updated") and gh_match["last_updated"] > wowi_date:
+                        suggestion = {
+                            "current_repo": repo,
+                            "suggested_repo": gh_match["repo"],
+                            "current_updated": wowi_date,
+                            "suggested_updated": gh_match["last_updated"],
+                            "folders": item["folders"],
+                        }
+
+                if not versions_match(installed_ver, latest["version"], toc_ver=toc_ver):
                     return {
-                        "repo": repo,
-                        "installed_version": installed_ver,
-                        "latest_version": latest["version"],
-                        "asset_name": latest["asset_name"],
+                        "kind": "update",
+                        "data": {
+                            "repo": repo,
+                            "installed_version": installed_ver or toc_ver or "Unknown",
+                            "latest_version": latest["version"],
+                            "asset_name": latest["asset_name"],
+                            "published_at": latest.get("published_at") or "",
+                            "prerelease": bool(latest.get("prerelease")),
+                        },
+                        "suggestion": suggestion,
                     }
-            except Exception:
-                return None
-            return None
+                if suggestion:
+                    return {"kind": "ok", "suggestion": suggestion}
+                return {"kind": "ok"}
+            except Exception as exc:
+                return {
+                    "kind": "error",
+                    "error": {
+                        "repo": repo,
+                        "error": str(exc),
+                        "rate_limited": isinstance(exc, GitHubRateLimitError),
+                    },
+                }
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-            for result in pool.map(check_single, tracked_repos):
-                if result:
-                    updates_available.append(result)
+            for result in pool.map(check_single, active_repos):
+                if not result:
+                    continue
+                if result.get("suggestion"):
+                    source_suggestions.append(result["suggestion"])
+                if result["kind"] == "update":
+                    updates.append(result["data"])
+                elif result["kind"] == "error":
+                    errors.append(result["error"])
 
-        return updates_available
+        return {
+            "count": len(updates),
+            "updates": updates,
+            "checked_count": len(active_repos),
+            "untracked_count": len(untracked_folders),
+            "untracked_folders": untracked_folders,
+            "errors": errors,
+            "rate_limited": any(e.get("rate_limited") for e in errors),
+            "source_suggestions": source_suggestions,
+        }
+
+    def check_all_updates(
+        self,
+        addons_path: str,
+        flavor: str = "retail",
+        bypass_cache: bool = True,
+        include_prereleases: Optional[bool] = None,
+    ) -> List[Dict]:
+        return self.check_all_updates_detailed(
+            addons_path=addons_path,
+            flavor=flavor,
+            bypass_cache=bypass_cache,
+            include_prereleases=include_prereleases,
+        )["updates"]
+
+    def auto_match_untracked(
+        self,
+        addons_path: str,
+        flavor: str = "retail",
+        catalog_provider: Optional[LocalCatalogProvider] = None,
+    ) -> Dict:
+        scanned = scan_addons_folder(addons_path, flavor=flavor)
+        existing_rows = fetch_registry_rows_for_path(self.conn, addons_path)
+        tracked = {r[0] for r in existing_rows}
+
+        addons_root = Path(addons_path)
+        matched: List[Dict] = []
+        remaining: List[str] = []
+
+        for addon in scanned:
+            folder_name = addon["folder_name"]
+            if folder_name in tracked:
+                continue
+            toc_path = resolve_toc_file(addons_root / folder_name, flavor=flavor)
+            tags = parse_toc_file(toc_path) if toc_path else {}
+            curse_id = tags.get("X-Curse-Project-ID", "").strip()
+            wago_id = tags.get("X-Wago-ID", "").strip()
+            wowi_id = tags.get("X-WoWI-ID", "").strip()
+
+            found_repo = None
+            match_reason = ""
+            if catalog_provider is not None and (curse_id or wago_id or wowi_id):
+                cat_match = catalog_provider.find_by_external_ids(
+                    curse_id=curse_id,
+                    wago_id=wago_id,
+                    wowi_id=wowi_id,
+                )
+                if cat_match:
+                    found_repo = cat_match["repo"]
+                    match_reason = "catalog_id"
+
+            if not found_repo and self.tukui_provider is not None:
+                try:
+                    tukui_match = self.tukui_provider.find_by_directory(folder_name)
+                    if tukui_match:
+                        found_repo = tukui_match["target"]
+                        match_reason = "tukui_dir"
+                except Exception:
+                    pass
+
+            if not found_repo and wowi_id.isdigit() and self.wowi_provider is not None:
+                found_repo = f"wowi:{wowi_id}"
+                match_reason = "wowi_id"
+
+            if found_repo:
+                linked = self.link_installed_folder(
+                    folder_name=folder_name,
+                    addons_path=addons_path,
+                    repo=found_repo,
+                    flavor=flavor,
+                )
+                matched.append({**linked, "reason": match_reason})
+            else:
+                remaining.append(folder_name)
+
+        return {
+            "matched_count": len(matched),
+            "matched": matched,
+            "remaining_untracked": remaining,
+        }
 
     def install_zip_bytes(
         self,
@@ -630,7 +1173,9 @@ class GitHubAddonUpdater:
                 installed_folders.append(src_dir.name)
 
         if repo:
+            norm_path = normalize_addons_path(addons_path)
             with self.conn:
+                delete_registry_rows_for_path(self.conn, addons_path, installed_folders)
                 for folder in installed_folders:
                     self.conn.execute(
                         """
@@ -640,7 +1185,7 @@ class GitHubAddonUpdater:
                             repo=excluded.repo,
                             installed_version=excluded.installed_version
                         """,
-                        (addons_path, folder, repo, version),
+                        (norm_path, folder, repo, version),
                     )
 
         return {
@@ -675,18 +1220,17 @@ class GitHubAddonUpdater:
             raise FileNotFoundError("Add-on folder not found.")
 
         cleaned_repo = repo.strip()
+        norm_path = normalize_addons_path(addons_path)
         if not cleaned_repo:
             with self.conn:
-                self.conn.execute(
-                    "DELETE FROM installed_registry WHERE addons_path = ? AND folder_name = ?",
-                    (addons_path, folder_name),
-                )
+                delete_registry_rows_for_path(self.conn, addons_path, [folder_name])
             return {"folder_name": folder_name, "repo": None, "installed_version": None}
 
         normalized_repo = normalize_repo_input(cleaned_repo)
         toc = resolve_toc_file(target, flavor=flavor)
         version = parse_toc_file(toc).get("Version", "Unknown") if toc else "Unknown"
         with self.conn:
+            delete_registry_rows_for_path(self.conn, addons_path, [folder_name])
             self.conn.execute(
                 """
                 INSERT INTO installed_registry (addons_path, folder_name, repo, installed_version)
@@ -695,17 +1239,30 @@ class GitHubAddonUpdater:
                     repo=excluded.repo,
                     installed_version=excluded.installed_version
                 """,
-                (addons_path, folder_name, normalized_repo, version),
+                (norm_path, folder_name, normalized_repo, version),
             )
         return {"folder_name": folder_name, "repo": normalized_repo, "installed_version": version}
 
-    def install_repo(self, repo: str, addons_path: str, flavor: str = "retail", force: bool = False) -> Dict:
+    def install_repo(
+        self,
+        repo: str,
+        addons_path: str,
+        flavor: str = "retail",
+        force: bool = False,
+        bypass_cache: bool = False,
+        include_prereleases: Optional[bool] = None,
+    ) -> Dict:
         repo = normalize_repo_input(repo)
         target_root = Path(addons_path)
         if not target_root.is_dir():
             raise FileNotFoundError(f"WoW AddOns directory does not exist: {addons_path}")
 
-        release = self.get_latest_release(repo, flavor=flavor)
+        release = self.get_latest_release(
+            repo,
+            flavor=flavor,
+            bypass_cache=bypass_cache,
+            include_prereleases=include_prereleases,
+        )
         provider = release.get("provider", "github")
 
         # Stage 1: Screen repository & release metadata BEFORE downloading archive bytes
@@ -744,11 +1301,18 @@ class GitHubAddonUpdater:
 db_conn = sqlite3.connect(DB_PATH, check_same_thread=False)
 with db_conn:
     fts_cols = [r[1] for r in db_conn.execute("PRAGMA table_info(addons_fts)").fetchall()]
-    if fts_cols and "flavors" not in fts_cols:
+    if fts_cols and (
+        "flavors" not in fts_cols
+        or "last_updated" not in fts_cols
+        or "curse_id" not in fts_cols
+        or "wago_id" not in fts_cols
+        or "wowi_id" not in fts_cols
+        or "has_release_json" not in fts_cols
+    ):
         db_conn.execute("DROP TABLE addons_fts")
     db_conn.execute("""
         CREATE VIRTUAL TABLE IF NOT EXISTS addons_fts USING fts5(
-            provider_id, name, author, summary, flavors
+            provider_id, name, author, summary, flavors, last_updated, curse_id, wago_id, wowi_id, has_release_json
         )
     """)
     db_conn.execute("""
@@ -769,6 +1333,8 @@ with db_conn:
 
 saved_token_row = db_conn.execute("SELECT value FROM app_settings WHERE key = 'github_token'").fetchone()
 active_token = (saved_token_row[0] if saved_token_row and saved_token_row[0] else GITHUB_TOKEN) or None
+saved_pre_row = db_conn.execute("SELECT value FROM app_settings WHERE key = 'include_prereleases'").fetchone()
+active_include_prereleases = bool(saved_pre_row and saved_pre_row[0] == "1")
 
 github_client = GitHubAPIClient(db_conn, token=active_token)
 catalog_provider = LocalCatalogProvider(db_conn)
@@ -792,9 +1358,16 @@ directory_engine.register_provider(
 updater_service = GitHubAddonUpdater(
     db_conn,
     token=active_token,
-    http_get_json=lambda u: github_client.get_json(u, ttl_seconds=900),
+    http_get_json=lambda u, ttl_seconds=900: github_client.get_json(u, ttl_seconds=ttl_seconds),
+    http_get_text=lambda u, ttl_seconds=86400: github_client.get_text(
+        u,
+        timeout=15,
+        ttl_seconds=ttl_seconds,
+        is_github_api=False,
+    ),
     wowi_provider=wowi_provider,
     tukui_provider=tukui_provider,
+    include_prereleases=active_include_prereleases,
 )
 preview_service = AddonPreviewService(
     headers=github_client.get_headers(),
@@ -824,6 +1397,7 @@ app = FastAPI(title="WoW Add-on Hub", version=APP_VERSION, lifespan=lifespan)
 class ScreenRequest(BaseModel):
     repo: str
     flavor: str = "retail"
+    include_prereleases: Optional[bool] = None
 
 
 class InstallRequest(BaseModel):
@@ -831,9 +1405,18 @@ class InstallRequest(BaseModel):
     addons_path: str
     flavor: str = "retail"
     force: bool = False
+    include_prereleases: Optional[bool] = None
 
 
 class BatchUpdateRequest(BaseModel):
+    addons_path: str
+    flavor: str = "retail"
+    allow_caution: bool = False
+    repos: Optional[List[str]] = None
+    include_prereleases: Optional[bool] = None
+
+
+class AutoMatchRequest(BaseModel):
     addons_path: str
     flavor: str = "retail"
 
@@ -856,6 +1439,7 @@ class LinkRepoRequest(BaseModel):
 
 class SettingsRequest(BaseModel):
     github_token: Optional[str] = None
+    include_prereleases: Optional[bool] = None
 
 
 @app.get("/assets/icon.png")
@@ -869,35 +1453,51 @@ def get_app_icon():
 def get_settings():
     return {
         "rate_limit": github_client.get_rate_limit_status(),
+        "include_prereleases": bool(updater_service.include_prereleases),
     }
 
 
 @app.post("/api/settings")
 def save_settings(payload: SettingsRequest):
-    token_val = (payload.github_token or "").strip()
-    with db_conn:
+    if payload.github_token is not None:
+        token_val = payload.github_token.strip()
+        with db_conn:
+            if token_val:
+                db_conn.execute(
+                    """
+                    INSERT INTO app_settings (key, value) VALUES ('github_token', ?)
+                    ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                    """,
+                    (token_val,),
+                )
+            else:
+                db_conn.execute("DELETE FROM app_settings WHERE key = 'github_token'")
+
+        github_client.set_token(token_val or None)
+        app_updater.headers = github_client.get_headers()
+        preview_service.headers = github_client.get_headers()
         if token_val:
+            try:
+                github_client.get_json("https://api.github.com/rate_limit", ttl_seconds=0)
+            except Exception:
+                pass
+
+    if payload.include_prereleases is not None:
+        flag = bool(payload.include_prereleases)
+        with db_conn:
             db_conn.execute(
                 """
-                INSERT INTO app_settings (key, value) VALUES ('github_token', ?)
+                INSERT INTO app_settings (key, value) VALUES ('include_prereleases', ?)
                 ON CONFLICT(key) DO UPDATE SET value=excluded.value
                 """,
-                (token_val,),
+                ("1" if flag else "0",),
             )
-        else:
-            db_conn.execute("DELETE FROM app_settings WHERE key = 'github_token'")
+        updater_service.include_prereleases = flag
 
-    github_client.set_token(token_val or None)
-    app_updater.headers = github_client.get_headers()
-    preview_service.headers = github_client.get_headers()
-    if token_val:
-        try:
-            github_client.get_json("https://api.github.com/rate_limit", ttl_seconds=0)
-        except Exception:
-            pass
     return {
         "status": "saved",
         "rate_limit": github_client.get_rate_limit_status(),
+        "include_prereleases": bool(updater_service.include_prereleases),
     }
 
 
@@ -944,11 +1544,8 @@ def get_detected_paths():
 @app.get("/api/installed")
 def list_installed_addons(addons_path: str = Query(...), flavor: str = Query("retail")):
     scanned = scan_addons_folder(addons_path, flavor=flavor)
-    cursor = db_conn.execute(
-        "SELECT folder_name, repo, installed_version FROM installed_registry WHERE addons_path = ?",
-        (addons_path,),
-    )
-    tracked = {row[0]: {"repo": row[1], "tracked_version": row[2]} for row in cursor.fetchall()}
+    rows = fetch_registry_rows_for_path(db_conn, addons_path)
+    tracked = {row[0]: {"repo": row[1], "tracked_version": row[2]} for row in rows}
     repo_counts: Dict[str, int] = {}
     for meta in tracked.values():
         repo_counts[meta["repo"]] = repo_counts.get(meta["repo"], 0) + 1
@@ -960,22 +1557,81 @@ def list_installed_addons(addons_path: str = Query(...), flavor: str = Query("re
 
 
 @app.get("/api/check-updates")
-def check_updates(addons_path: str = Query(...), flavor: str = Query("retail")):
-    updates = updater_service.check_all_updates(addons_path=addons_path, flavor=flavor)
-    return {"count": len(updates), "updates": updates}
+def check_updates(
+    addons_path: str = Query(...),
+    flavor: str = Query("retail"),
+    refresh: bool = Query(True),
+    include_prereleases: Optional[bool] = Query(None),
+):
+    result = updater_service.check_all_updates_detailed(
+        addons_path=addons_path,
+        flavor=flavor,
+        bypass_cache=refresh,
+        catalog_provider=catalog_provider,
+        include_prereleases=include_prereleases,
+    )
+    result["rate_limit"] = github_client.get_rate_limit_status()
+    return result
+
+
+@app.post("/api/auto-match")
+def auto_match_addons(payload: AutoMatchRequest):
+    return updater_service.auto_match_untracked(
+        addons_path=payload.addons_path,
+        flavor=payload.flavor,
+        catalog_provider=catalog_provider,
+    )
 
 
 @app.post("/api/update-all")
 def update_all_addons(payload: BatchUpdateRequest):
-    updates = updater_service.check_all_updates(addons_path=payload.addons_path, flavor=payload.flavor)
-    updated, errors = [], []
+    check = updater_service.check_all_updates_detailed(
+        addons_path=payload.addons_path,
+        flavor=payload.flavor,
+        bypass_cache=True,
+        catalog_provider=catalog_provider,
+        include_prereleases=payload.include_prereleases,
+    )
+    updates = check["updates"]
+    if payload.repos is not None:
+        allowed_repos = {r.strip().lower() for r in payload.repos if r and r.strip()}
+        updates = [u for u in updates if u["repo"].lower() in allowed_repos]
+
+    updated, needs_confirmation, blocked, errors = [], [], [], []
     for item in updates:
         try:
-            res = updater_service.install_repo(item["repo"], payload.addons_path, payload.flavor)
+            res = updater_service.install_repo(
+                item["repo"],
+                payload.addons_path,
+                payload.flavor,
+                force=payload.allow_caution,
+                bypass_cache=True,
+                include_prereleases=payload.include_prereleases,
+            )
             updated.append(res)
+        except ScreeningConfirmationRequired as exc:
+            needs_confirmation.append({
+                "repo": item["repo"],
+                "latest_version": item.get("latest_version", ""),
+                "detail": exc.report.summary,
+                "report": exc.report.to_dict(),
+            })
+        except SecurityScreeningError as exc:
+            blocked.append({
+                "repo": item["repo"],
+                "latest_version": item.get("latest_version", ""),
+                "detail": exc.report.summary,
+                "report": exc.report.to_dict(),
+            })
         except Exception as exc:
             errors.append({"repo": item["repo"], "error": str(exc)})
-    return {"updated_count": len(updated), "updated": updated, "errors": errors}
+    return {
+        "updated_count": len(updated),
+        "updated": updated,
+        "needs_confirmation": needs_confirmation,
+        "blocked": blocked,
+        "errors": errors,
+    }
 
 
 @app.get("/api/search")
@@ -1017,7 +1673,11 @@ def preview_addon(repo: str = Query(...)):
 @app.post("/api/screen")
 def screen_addon(payload: ScreenRequest):
     try:
-        report = updater_service.screen_repo(payload.repo, flavor=payload.flavor)
+        report = updater_service.screen_repo(
+            payload.repo,
+            flavor=payload.flavor,
+            include_prereleases=payload.include_prereleases,
+        )
         return report.to_dict()
     except GitHubRateLimitError as err:
         raise HTTPException(status_code=429, detail=str(err))
@@ -1035,6 +1695,7 @@ def install_addon(payload: InstallRequest):
             payload.addons_path,
             payload.flavor,
             force=payload.force,
+            include_prereleases=payload.include_prereleases,
         )
         return {"status": "installed", **result}
     except SecurityScreeningError as err:
@@ -1138,18 +1799,14 @@ def uninstall_addon(
 
     folders_to_remove = [folder_name]
     if remove_siblings:
-        row = db_conn.execute(
-            "SELECT repo FROM installed_registry WHERE addons_path = ? AND folder_name = ?",
-            (addons_path, folder_name),
-        ).fetchone()
-        if row:
-            sibling_rows = db_conn.execute(
-                "SELECT folder_name FROM installed_registry WHERE addons_path = ? AND repo = ?",
-                (addons_path, row[0]),
-            ).fetchall()
-            for (sib_name,) in sibling_rows:
+        reg_rows = fetch_registry_rows_for_path(db_conn, addons_path)
+        repo_by_folder = {r[0]: r[1] for r in reg_rows}
+        primary_repo = repo_by_folder.get(folder_name)
+        if primary_repo:
+            for sib_name, sib_repo, _ in reg_rows:
                 if (
-                    sib_name not in folders_to_remove
+                    sib_repo == primary_repo
+                    and sib_name not in folders_to_remove
                     and not sib_name.startswith("Blizzard_")
                     and "/" not in sib_name
                     and "\\" not in sib_name
@@ -1170,11 +1827,7 @@ def uninstall_addon(
             removed_folders.append(fname)
 
     with db_conn:
-        for fname in folders_to_remove:
-            db_conn.execute(
-                "DELETE FROM installed_registry WHERE addons_path = ? AND folder_name = ?",
-                (addons_path, fname),
-            )
+        delete_registry_rows_for_path(db_conn, addons_path, folders_to_remove)
     return {
         "status": "removed",
         "folder_name": folder_name,
@@ -1248,9 +1901,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <button id="appUpdateBtn" class="warning" style="display:none;" onclick="promptAppUpdate()"></button>
         <button onclick="loadInstalled()">My Add-ons</button>
         <button class="secondary" onclick="openManualModal()">Manual Add-on</button>
-        <button class="secondary" onclick="checkAllUpdates()">Check Updates</button>
+        <button id="autoMatchBtn" class="secondary" style="display:none;" onclick="autoMatchUntracked()">Auto-Match</button>
+        <button class="secondary" onclick="checkAllUpdates(true)">Check Updates</button>
         <button class="secondary" onclick="openSettingsModal()">Settings</button>
-        <button id="updateAllBtn" class="success" style="display:none;" onclick="updateAll()">Update All</button>
+        <button id="updateAllBtn" class="success" style="display:none;" onclick="updateAll(false)">Update All</button>
       </div>
     </div>
     <div class="bar">
@@ -1267,6 +1921,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <label class="toggle" title="Only show add-ons verified for the selected WoW version">
         <input type="checkbox" id="strictFlavor" checked onchange="if (activeView === 'search') searchAddons()" />
         Strict flavor filter
+      </label>
+      <label class="toggle" title="Include newer beta/pre-release GitHub builds when checking for updates">
+        <input type="checkbox" id="includePrereleases" onchange="togglePrereleases(this.checked)" />
+        Include beta/pre-releases
       </label>
       <button onclick="searchAddons()">Search Directory</button>
     </div>
@@ -1285,11 +1943,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <script>
     let detectedPaths = {};
     let pendingUpdates = {};
+    let sourceSuggestions = {};
     let activeView = 'installed';
     let appUpdateInfo = null;
     const statusEl = document.getElementById('status');
     const listEl = document.getElementById('list');
     const updateAllBtn = document.getElementById('updateAllBtn');
+    const autoMatchBtn = document.getElementById('autoMatchBtn');
     const appUpdateBtn = document.getElementById('appUpdateBtn');
     const appVersionBadge = document.getElementById('appVersionBadge');
     const modalBackdrop = document.getElementById('modalBackdrop');
@@ -1377,8 +2037,38 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       statusEl.textContent = `Verified v${data.latest_version}. Restarting to apply update...`;
     }
 
+    async function togglePrereleases(enabled) {
+      const res = await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ include_prereleases: Boolean(enabled) }),
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      const tb = document.getElementById('includePrereleases');
+      if (tb) tb.checked = Boolean(data.include_prereleases);
+      const modalCb = document.getElementById('settingsPrereleaseToggle');
+      if (modalCb) modalCb.checked = Boolean(data.include_prereleases);
+      statusEl.textContent = data.include_prereleases
+        ? 'Beta / pre-release builds enabled.'
+        : 'Stable releases preferred.';
+      if (document.getElementById('wowPath').value) {
+        await checkAllUpdates(true);
+      }
+    }
+
     async function init() {
       checkAppUpdate();
+      try {
+        const sRes = await fetch('/api/settings');
+        if (sRes.ok) {
+          const sData = await sRes.json();
+          const tb = document.getElementById('includePrereleases');
+          if (tb) tb.checked = Boolean(sData.include_prereleases);
+        }
+      } catch (e) {
+        // Ignore settings load error during boot
+      }
       const res = await fetch('/api/detect-paths');
       const data = await res.json();
       detectedPaths = data.paths || {};
@@ -1428,19 +2118,29 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       renderInstalled(data.addons);
     }
 
+    function isStaleDate(dateStr) {
+      if (!dateStr) return false;
+      const ms = Date.parse(dateStr);
+      if (isNaN(ms)) return false;
+      return (Date.now() - ms) > (540 * 86400 * 1000);
+    }
+
     function renderInstalled(addons) {
       listEl.innerHTML = addons.map(a => {
         const upd = a.github_repo ? pendingUpdates[a.github_repo] : null;
+        const sugg = a.github_repo ? sourceSuggestions[a.github_repo] : null;
         return `
           <div class="card">
             <div>
               <strong>${escapeHtml(a.title)}</strong>
               <span class="badge">v${escapeHtml(a.version)}</span>
-              ${upd ? `<span class="badge update">New: ${escapeHtml(upd.latest_version)}</span>` : ''}
-              <div class="meta">Folder: ${escapeHtml(a.folder_name)} | Author: ${escapeHtml(a.author)} ${a.github_repo ? '| Source: ' + escapeHtml(a.github_repo) : ''}</div>
+              ${upd ? `<span class="badge update">New: ${escapeHtml(upd.latest_version)}${upd.prerelease ? ' (pre)' : ''}</span>` : ''}
+              ${sugg ? `<span class="badge caution" title="Newer source found on GitHub (${escapeHtml(sugg.suggested_updated)})">Newer on GitHub</span>` : ''}
+              <div class="meta">Folder: ${escapeHtml(a.folder_name)} | Author: ${escapeHtml(a.author)} ${a.github_repo ? '| Source: ' + escapeHtml(a.github_repo) : '| Untracked'}</div>
             </div>
             <div class="actions">
               ${upd ? `<button class="success" onclick="screenAndInstall(${escapeHtml(JSON.stringify(a.github_repo))})">Update</button>` : ''}
+              ${sugg ? `<button class="warning" onclick="switchToSuggestedSource(${escapeHtml(JSON.stringify(a.folder_name))}, ${escapeHtml(JSON.stringify(sugg.suggested_repo))})">Switch to GitHub</button>` : ''}
               <button class="secondary" onclick="promptLinkRepo(${escapeHtml(JSON.stringify(a.folder_name))}, ${escapeHtml(JSON.stringify(a.github_repo || ''))})">${a.github_repo ? 'Edit Repo' : 'Link Repo'}</button>
               <button class="danger" onclick="promptRemoveAddon(${escapeHtml(JSON.stringify(a.folder_name))}, ${Number(a.repo_folder_count || 0)}, ${escapeHtml(JSON.stringify(a.github_repo || ''))})">Remove</button>
             </div>
@@ -1449,29 +2149,140 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }).join('') || '<p>No add-ons found in this folder.</p>';
     }
 
-    async function checkAllUpdates() {
+    async function switchToSuggestedSource(folder, suggestedRepo) {
+      statusEl.textContent = `Switching ${folder} to ${suggestedRepo}...`;
+      const res = await fetch('/api/link-repo', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          folder_name: folder,
+          addons_path: document.getElementById('wowPath').value,
+          repo: suggestedRepo,
+          flavor: document.getElementById('flavor').value,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        statusEl.textContent = `Switch error: ${data.detail}`;
+        return;
+      }
+      statusEl.textContent = `Switched ${folder} to ${suggestedRepo}. Checking updates...`;
+      await checkAllUpdates(true);
+    }
+
+    async function autoMatchUntracked() {
+      const path = document.getElementById('wowPath').value;
+      const flavor = document.getElementById('flavor').value;
+      if (!path) return;
+      statusEl.textContent = 'Matching untracked add-ons against catalogs...';
+      const res = await fetch('/api/auto-match', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ addons_path: path, flavor }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        statusEl.textContent = `Auto-match error: ${data.detail}`;
+        return;
+      }
+      statusEl.textContent = `Matched ${data.matched_count} add-on(s). Checking updates...`;
+      await checkAllUpdates(true);
+    }
+
+    function refreshUpdateAllButton() {
+      const count = Object.keys(pendingUpdates).length;
+      if (count > 0) {
+        updateAllBtn.style.display = 'inline-block';
+        updateAllBtn.textContent = `Update All (${count})`;
+      } else {
+        updateAllBtn.style.display = 'none';
+      }
+    }
+
+    async function checkAllUpdates(refresh = true) {
       const path = encodeURIComponent(document.getElementById('wowPath').value);
       const flavor = document.getElementById('flavor').value;
       if (!path) return;
-      statusEl.textContent = 'Checking GitHub for updates...';
-      const res = await fetch(`/api/check-updates?addons_path=${path}&flavor=${flavor}`);
+      statusEl.textContent = 'Checking update sources...';
+      const res = await fetch(`/api/check-updates?addons_path=${path}&flavor=${flavor}&refresh=${refresh}`);
       const data = await res.json();
       pendingUpdates = {};
-      data.updates.forEach(u => pendingUpdates[u.repo] = u);
-      if (data.count > 0) {
-        updateAllBtn.style.display = 'inline-block';
-        updateAllBtn.textContent = `Update All (${data.count})`;
-        statusEl.textContent = `${data.count} update(s) available!`;
+      (data.updates || []).forEach(u => pendingUpdates[u.repo] = u);
+      sourceSuggestions = {};
+      (data.source_suggestions || []).forEach(s => sourceSuggestions[s.current_repo] = s);
+      refreshUpdateAllButton();
+
+      const untrackedCount = Number(data.untracked_count || 0);
+      if (untrackedCount > 0) {
+        autoMatchBtn.style.display = 'inline-block';
+        autoMatchBtn.textContent = `Auto-Match (${untrackedCount})`;
       } else {
-        updateAllBtn.style.display = 'none';
-        statusEl.textContent = 'All tracked add-ons are up to date.';
+        autoMatchBtn.style.display = 'none';
       }
+
+      const checkedCount = Number(data.checked_count || 0);
+      const errs = data.errors || [];
+      const parts = [];
+      if (data.rate_limited) {
+        parts.push('GitHub API rate limit hit (add a token in Settings for 5,000 req/hr).');
+      }
+      if (data.count > 0) {
+        parts.push(`${data.count} update(s) available (checked ${checkedCount} tracked).`);
+      } else if (errs.length > 0) {
+        parts.push(`No updates confirmed — ${errs.length} check(s) failed: ${errs[0].repo} (${errs[0].error}).`);
+      } else if (checkedCount === 0 && untrackedCount > 0) {
+        parts.push(`0 tracked add-ons (${untrackedCount} untracked found — click Auto-Match or Link Repo to check updates).`);
+      } else if (checkedCount === 0) {
+        parts.push('No tracked add-ons found to check.');
+      } else {
+        parts.push(`All ${checkedCount} tracked add-on(s) are up to date.`);
+      }
+      if (data.count > 0 && errs.length > 0) {
+        parts.push(`${errs.length} check(s) failed.`);
+      }
+      if (checkedCount > 0 && untrackedCount > 0) {
+        parts.push(`${untrackedCount} untracked add-on(s) skipped.`);
+      }
+      statusEl.textContent = parts.join(' ');
+
       const instRes = await fetch(`/api/installed?addons_path=${path}&flavor=${flavor}`);
       const instData = await instRes.json();
       renderInstalled(instData.addons);
     }
 
-    async function updateAll() {
+    function showBatchConfirmationModal(items) {
+      modalTitle.innerHTML = `Updates Require Confirmation <span class="badge caution">${items.length} CAUTION</span>`;
+      const rows = items.map(it => `
+        <div class="finding warning">
+          <strong>${escapeHtml(it.repo)}</strong> <span class="badge">${escapeHtml(it.latest_version || '')}</span><br/>
+          ${escapeHtml(it.detail || 'Security screening flagged warnings for review.')}
+        </div>
+      `).join('');
+      modalBody.innerHTML = `
+        <p>The following add-on update(s) triggered non-critical screening warnings (common for libraries like LibDeflate or in-game chat/comms add-ons). Review and confirm to proceed:</p>
+        ${rows}
+      `;
+      modalFooter.innerHTML = '';
+
+      const cancelBtn = document.createElement('button');
+      cancelBtn.className = 'secondary';
+      cancelBtn.textContent = 'Keep Pending';
+      cancelBtn.onclick = closeModal;
+      modalFooter.appendChild(cancelBtn);
+
+      const proceedBtn = document.createElement('button');
+      proceedBtn.className = 'warning';
+      proceedBtn.textContent = 'Proceed & Update Caution Add-ons';
+      proceedBtn.onclick = () => {
+        closeModal();
+        const repos = items.map(it => it.repo);
+        updateAll(true, repos);
+      };
+      modalFooter.appendChild(proceedBtn);
+      modalBackdrop.classList.add('open');
+    }
+
+    async function updateAll(allowCaution = false, repos = null) {
       statusEl.textContent = 'Screening & updating add-ons...';
       updateAllBtn.style.display = 'none';
       const res = await fetch('/api/update-all', {
@@ -1479,14 +2290,36 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           addons_path: document.getElementById('wowPath').value,
-          flavor: document.getElementById('flavor').value
+          flavor: document.getElementById('flavor').value,
+          allow_caution: allowCaution,
+          repos: repos
         })
       });
       const data = await res.json();
-      pendingUpdates = {};
-      const errMsg = data.errors && data.errors.length ? ` (${data.errors.length} skipped/blocked)` : '';
-      statusEl.textContent = `Updated ${data.updated_count} add-on(s)${errMsg}.`;
-      loadInstalled();
+      (data.updated || []).forEach(u => {
+        if (u.repo) delete pendingUpdates[u.repo];
+      });
+      refreshUpdateAllButton();
+
+      const needsConfirm = data.needs_confirmation || [];
+      const blocked = data.blocked || [];
+      const errs = data.errors || [];
+      const notes = [];
+      if (needsConfirm.length) notes.push(`${needsConfirm.length} need confirmation`);
+      if (blocked.length) notes.push(`${blocked.length} blocked`);
+      if (errs.length) notes.push(`${errs.length} failed`);
+      const suffix = notes.length ? ` (${notes.join(', ')})` : '';
+      statusEl.textContent = `Updated ${data.updated_count} add-on(s)${suffix}.`;
+
+      if (needsConfirm.length) {
+        showBatchConfirmationModal(needsConfirm);
+      }
+
+      const path = encodeURIComponent(document.getElementById('wowPath').value);
+      const flavor = document.getElementById('flavor').value;
+      const instRes = await fetch(`/api/installed?addons_path=${path}&flavor=${flavor}`);
+      const instData = await instRes.json();
+      renderInstalled(instData.addons);
     }
 
     async function searchAddons() {
@@ -1508,11 +2341,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const flavorBadges = (item.flavors && item.flavors.length)
           ? item.flavors.map(f => `<span class="badge">${escapeHtml(f)}</span>`).join('')
           : '<span class="badge">unverified</span>';
+        const verBadge = item.version ? `<span class="badge">${escapeHtml(item.version)}</span>` : '';
+        const staleBadge = isStaleDate(item.last_updated) ? '<span class="badge caution">Stale</span>' : '';
+        const updMeta = item.last_updated ? ` | Updated ${escapeHtml(item.last_updated)}` : '';
         return `
         <div class="card">
           <div>
-            <strong>${escapeHtml(item.name)}</strong> <span class="badge">${escapeHtml(item.provider)}</span>${flavorBadges}
-            <div class="meta">${escapeHtml(item.install_target)} — ${escapeHtml(item.summary)}</div>
+            <strong>${escapeHtml(item.name)}</strong> <span class="badge">${escapeHtml(item.provider)}</span>${verBadge}${flavorBadges}${staleBadge}
+            <div class="meta">${escapeHtml(item.install_target)} — ${escapeHtml(item.summary)}${updMeta}</div>
           </div>
           <div class="actions">
             <button class="secondary" onclick="previewRepo(${escapeHtml(JSON.stringify(item.install_target))})">Preview</button>
@@ -1803,6 +2639,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <div class="meta" style="margin-bottom:8px;">Current status: <strong>${escapeHtml(limitInfo)}</strong></div>
           <div class="meta" style="margin-bottom:8px;">Optional: paste a GitHub Personal Access Token (no repo scopes needed for public read access) to raise your limit from 60 to 5,000 requests/hour.</div>
           <input id="settingsTokenInput" type="password" class="path" style="width:100%;" placeholder="${rl.has_token ? 'Token saved (enter new token to replace, or leave blank & click Clear)' : 'ghp_... or github_pat_...'}" />
+        </div>
+        <div class="section-box">
+          <h3>Release Channel</h3>
+          <label class="toggle" style="margin-bottom:4px;">
+            <input id="settingsPrereleaseToggle" type="checkbox" ${data.include_prereleases ? 'checked' : ''} onchange="togglePrereleases(this.checked)" />
+            Include beta / pre-release builds (e.g., for add-ons that publish newer betas than their latest stable tag)
+          </label>
         </div>
         <div class="section-box">
           <h3>Local API Cache</h3>
